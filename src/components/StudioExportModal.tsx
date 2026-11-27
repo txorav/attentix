@@ -1,15 +1,16 @@
 import React, { useState } from 'react';
-import { AOIRegion, DomainPreset, SaliencyTensorResult } from '../types/studio';
+import { AOIRegion, DomainPreset, SaliencyTensorResult } from '@/types/studio';
 import {
-  Download,
-  Copy,
-  Check,
-  Camera,
-  FileSpreadsheet,
-  FileJson,
-  X,
-  Layers,
-} from 'lucide-react';
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogDescription,
+} from '@/components/ui/dialog';
+import { Button } from '@/components/ui/button';
+import { Separator } from '@/components/ui/separator';
+import { Download, Copy, Check, Camera, FileSpreadsheet } from 'lucide-react';
+import { toast } from 'sonner';
 
 interface StudioExportModalProps {
   open: boolean;
@@ -30,7 +31,20 @@ export const StudioExportModal: React.FC<StudioExportModalProps> = ({
 }) => {
   const [copied, setCopied] = useState(false);
 
-  if (!open || !analysis) return null;
+  if (!analysis) {
+    return (
+      <Dialog open={open} onOpenChange={(isOpen) => !isOpen && onClose()}>
+        <DialogContent className="w-[calc(100vw-2rem)] sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Export Report</DialogTitle>
+            <DialogDescription>
+              Run a saliency analysis first to export JSON telemetry, AOI tables, or rendered PNG heatmaps.
+            </DialogDescription>
+          </DialogHeader>
+        </DialogContent>
+      </Dialog>
+    );
+  }
 
   const exportPayload = {
     engineVersion: analysis.engineVersion || '2.0.0',
@@ -46,8 +60,18 @@ export const StudioExportModal: React.FC<StudioExportModalProps> = ({
       ppd: Math.round(Math.max(analysis.width, analysis.height) * 0.025),
     },
     channelValid: analysis.channelValid || {
-      I: true, C: true, O: true, SR: true, FT: true,
-      U: true, P: true, CL: true, T: true, FA: false, S: true, L: false,
+      I: true,
+      C: true,
+      O: true,
+      SR: true,
+      FT: true,
+      U: true,
+      P: true,
+      CL: true,
+      T: true,
+      FA: false,
+      S: true,
+      L: false,
     },
     metrics: analysis.metrics || {
       focusScore: Number((analysis.clarityScore / 100).toFixed(2)),
@@ -64,21 +88,27 @@ export const StudioExportModal: React.FC<StudioExportModalProps> = ({
       value: analysis.clarityScore ?? 0,
       terms: {},
     },
-    aoi: (analysis.aoi && analysis.aoi.length > 0) ? analysis.aoi : aois.map((a, i) => ({
-      id: a.id,
-      bbox: [a.x, a.y, a.width, a.height],
-      share: Number((a.shareOfAttention / 100).toFixed(2)),
-      peak: a.noticeability,
-      dominant: a.dominant || ['I', 'CL'],
-      rank: i + 1,
-    })),
-    scanpath: (analysis.scanpath && analysis.scanpath.length > 0) ? analysis.scanpath : analysis.fixations.map((f) => ({
-      x: f.x,
-      y: f.y,
-      order: f.order,
-      dwellMs: f.dwellMs,
-      ttffMs: f.ttffMs,
-    })),
+    aoi:
+      analysis.aoi && analysis.aoi.length > 0
+        ? analysis.aoi
+        : aois.map((a, i) => ({
+            id: a.id,
+            bbox: [a.x, a.y, a.width, a.height],
+            share: Number((a.shareOfAttention / 100).toFixed(2)),
+            peak: a.noticeability,
+            dominant: a.dominant || ['I', 'CL'],
+            rank: i + 1,
+          })),
+    scanpath:
+      analysis.scanpath && analysis.scanpath.length > 0
+        ? analysis.scanpath
+        : analysis.fixations.map((f) => ({
+            x: f.x,
+            y: f.y,
+            order: f.order,
+            dwellMs: f.dwellMs,
+            ttffMs: f.ttffMs,
+          })),
     warnings: analysis.warnings || [],
     quantiles: analysis.quantiles,
   };
@@ -97,8 +127,11 @@ export const StudioExportModal: React.FC<StudioExportModalProps> = ({
       document.execCommand('copy');
       document.body.removeChild(textArea);
       setCopied(true);
+      toast.success('JSON copied to clipboard');
       setTimeout(() => setCopied(false), 2000);
-    } catch {}
+    } catch {
+      toast.error('Failed to copy to clipboard');
+    }
   };
 
   const handleCopy = () => {
@@ -106,6 +139,7 @@ export const StudioExportModal: React.FC<StudioExportModalProps> = ({
       navigator.clipboard.writeText(jsonString).then(
         () => {
           setCopied(true);
+          toast.success('JSON copied to clipboard');
           setTimeout(() => setCopied(false), 2000);
         },
         () => fallbackCopy()
@@ -123,6 +157,7 @@ export const StudioExportModal: React.FC<StudioExportModalProps> = ({
     a.download = `attentix_telemetry_${Date.now()}.json`;
     a.click();
     URL.revokeObjectURL(url);
+    toast.success('Downloaded JSON report');
   };
 
   const handleDownloadCSV = () => {
@@ -141,77 +176,68 @@ export const StudioExportModal: React.FC<StudioExportModalProps> = ({
     a.download = `attentix_aois_${Date.now()}.csv`;
     a.click();
     URL.revokeObjectURL(url);
+    toast.success('Downloaded AOI CSV table');
   };
 
   const handleDownloadPNG = () => {
     const canvas = document.getElementById('attentix-viewport-canvas') as HTMLCanvasElement;
-    if (!canvas) return;
+    if (!canvas) {
+      toast.error('Switch to Canvas view to export PNG');
+      return;
+    }
     try {
       const url = canvas.toDataURL('image/png');
       const a = document.createElement('a');
       a.href = url;
       a.download = `attentix_composite_${Date.now()}.png`;
       a.click();
-    } catch {}
+      toast.success('Downloaded high-resolution PNG');
+    } catch {
+      toast.error('Failed to export PNG');
+    }
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
-      <div className="bg-[#11131C] border border-white/15 rounded-xl w-full max-w-2xl max-h-[85vh] flex flex-col shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150">
-        {/* Modal Header */}
-        <div className="p-4 border-b border-white/10 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Layers className="w-5 h-5 text-[#00E599]" />
-            <h2 className="text-sm font-semibold text-white">Export Neuromarketing Telemetry</h2>
-            <span className="text-[10px] font-mono bg-white/5 border border-white/10 px-2 py-0.5 rounded text-zinc-400">
-              attentix-v2.0
+    <Dialog open={open} onOpenChange={(isOpen) => !isOpen && onClose()}>
+      <DialogContent className="w-[calc(100vw-2rem)] sm:max-w-2xl max-h-[88dvh] flex flex-col p-5 sm:p-6 gap-4">
+        <DialogHeader>
+          <DialogTitle className="text-base font-semibold">Export Analysis Report</DialogTitle>
+          <DialogDescription className="text-xs flex flex-wrap items-center gap-1.5">
+            <span>{activeAssetTitle}</span>
+            <span aria-hidden="true">·</span>
+            <span className="font-mono tabular-nums">
+              {analysis.width}×{analysis.height}
             </span>
-          </div>
-          <button
-            onClick={onClose}
-            className="p-1 rounded text-zinc-400 hover:text-white hover:bg-white/10 transition-colors"
-          >
-            <X className="w-4 h-4" />
-          </button>
+            <span aria-hidden="true">·</span>
+            <span className="tabular-nums">{aois.length} AOIs</span>
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2">
+          <Button onClick={handleDownloadJSON} size="sm" className="h-10 sm:h-9 gap-1.5">
+            <Download className="h-3.5 w-3.5" />
+            <span>Download JSON</span>
+          </Button>
+          <Button onClick={handleDownloadPNG} variant="outline" size="sm" className="h-10 sm:h-9 gap-1.5">
+            <Camera className="h-3.5 w-3.5" />
+            <span>Export PNG</span>
+          </Button>
+          <Button onClick={handleDownloadCSV} variant="outline" size="sm" className="h-10 sm:h-9 gap-1.5">
+            <FileSpreadsheet className="h-3.5 w-3.5" />
+            <span>AOI CSV</span>
+          </Button>
+          <Button onClick={handleCopy} variant="secondary" size="sm" className="h-10 sm:h-9 gap-1.5 sm:ml-auto">
+            {copied ? <Check className="h-3.5 w-3.5 text-primary" /> : <Copy className="h-3.5 w-3.5" />}
+            <span>{copied ? 'Copied' : 'Copy JSON'}</span>
+          </Button>
         </div>
 
-        {/* Action Buttons Bar */}
-        <div className="p-4 border-b border-white/10 bg-[#08090E]/40 flex flex-wrap items-center gap-2">
-          <button
-            onClick={handleDownloadJSON}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#00E599] text-[#08090E] text-xs font-semibold hover:bg-[#00E599]/90 transition-colors shadow-sm"
-          >
-            <Download className="w-3.5 h-3.5" />
-            Download .JSON
-          </button>
-          <button
-            onClick={handleDownloadPNG}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-white/5 hover:bg-white/10 text-zinc-200 border border-white/10 text-xs font-medium transition-colors"
-          >
-            <Camera className="w-3.5 h-3.5 text-zinc-400" />
-            High-Res PNG
-          </button>
-          <button
-            onClick={handleDownloadCSV}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-white/5 hover:bg-white/10 text-zinc-200 border border-white/10 text-xs font-medium transition-colors"
-          >
-            <FileSpreadsheet className="w-3.5 h-3.5 text-zinc-400" />
-            AOI Table (.csv)
-          </button>
-          <button
-            onClick={handleCopy}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-white/10 hover:bg-white/15 text-zinc-200 text-xs font-medium transition-colors ml-auto"
-          >
-            {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-            {copied ? 'Copied' : 'Copy JSON'}
-          </button>
-        </div>
+        <Separator />
 
-        {/* JSON Preview Block */}
-        <div className="flex-1 p-4 overflow-y-auto font-mono text-[11px] text-zinc-300 bg-[#08090E] select-all leading-relaxed">
-          <pre>{jsonString}</pre>
+        <div className="flex-1 min-h-0 overflow-y-auto rounded-lg border border-border bg-muted/40 p-4 font-mono text-[11px] text-foreground/90 select-all leading-relaxed tabular-nums">
+          <pre className="whitespace-pre-wrap break-words">{jsonString}</pre>
         </div>
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   );
 };

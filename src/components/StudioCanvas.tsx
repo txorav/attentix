@@ -2,13 +2,19 @@ import React, { useRef, useState, useEffect, useCallback } from 'react';
 import {
   AOIRegion,
   ColormapTheme,
-  FixationPoint,
   LayerInspectorId,
   SaliencyTensorResult,
   VisualMode,
-} from '../types/studio';
-import { renderAttentionHeatmapRGBA } from '../engine/saliency-core';
-import { calculateAOIMetrics } from '../engine/aoi-calculator';
+} from '@/types/studio';
+import { renderAttentionHeatmapRGBA } from '@/engine/saliency-core';
+import { calculateAOIMetrics } from '@/engine/aoi-calculator';
+import { Button } from '@/components/ui/button';
+import { Separator } from '@/components/ui/separator';
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip';
 import {
   Maximize2,
   ZoomIn,
@@ -20,8 +26,9 @@ import {
   Trash2,
   Footprints,
   Layers,
-  HelpCircle,
 } from 'lucide-react';
+import { cn } from '@/lib/utils';
+import { toast } from 'sonner';
 
 interface StudioCanvasProps {
   imageElement: HTMLImageElement | null;
@@ -55,7 +62,6 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
   analysisResult,
   visualMode = 'heatmap',
   activeLayer = 'none',
-  onChangeActiveLayer,
   colormapTheme = 'turbo',
   heatmapOpacity = 0.8,
   fogThreshold = 0.35,
@@ -68,7 +74,6 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
   secondaryImageElement,
   showContours = true,
   darkenBase = 0.38,
-  onChangeVisualMode,
   showScanpathOverlay: propShowScanpathOverlay,
   onToggleScanpathOverlay,
   showAoiOverlay: propShowAoiOverlay,
@@ -82,7 +87,7 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [activeTool, setActiveTool] = useState<CanvasTool>('select');
 
-  // Layer Overlay Toggles (local fallback if parent doesn't control)
+  // Local fallbacks for overlay visibility
   const [localShowScanpath, setLocalShowScanpath] = useState<boolean>(true);
   const [localShowAoi, setLocalShowAoi] = useState<boolean>(true);
 
@@ -99,11 +104,14 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
     else setLocalShowAoi(val);
   };
 
+  // Multi-touch pinch-to-zoom tracking
+  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinchStartRef = useRef<{ dist: number; zoom: number } | null>(null);
+
   // Dragging & Interaction states
   const [isPanning, setIsPanning] = useState(false);
   const [panStart, setPanStart] = useState({ x: 0, y: 0 });
 
-  // AOI Creation / Resizing state
   const [drawingBox, setDrawingBox] = useState<{
     startX: number;
     startY: number;
@@ -128,12 +136,14 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
   const handleFitToScreen = useCallback(() => {
     if (!containerRef.current || !imageElement) return;
     const rect = containerRef.current.getBoundingClientRect();
-    const padding = 48;
-    const availW = rect.width - padding;
-    const availH = rect.height - padding;
+    const isSmall = rect.width < 640;
+    const paddingX = isSmall ? 24 : 56;
+    const paddingY = isSmall ? 96 : 72;
+    const availW = Math.max(120, rect.width - paddingX);
+    const availH = Math.max(120, rect.height - paddingY);
 
     const scale = Math.min(availW / imageElement.naturalWidth, availH / imageElement.naturalHeight, 1.0);
-    setZoom(Number(Math.max(0.2, scale).toFixed(2)));
+    setZoom(Number(Math.max(0.18, scale).toFixed(2)));
     setPan({ x: 0, y: 0 });
   }, [imageElement]);
 
@@ -143,7 +153,22 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
     }
   }, [imageElement, handleFitToScreen]);
 
-  // Main Render Pass: Direct Pixel Compositing into HTML5 Canvas via renderAttentionHeatmapRGBA & putImageData
+  // Refit smoothly when viewport resizes significantly (e.g. mobile orientation change)
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    let lastW = el.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (Math.abs(el.clientWidth - lastW) > 80) {
+        lastW = el.clientWidth;
+        handleFitToScreen();
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [handleFitToScreen]);
+
+  // Main Render Pass: Direct Pixel Compositing into HTML5 Canvas
   useEffect(() => {
     if (!canvasRef.current || !imageElement) return;
     const canvas = canvasRef.current;
@@ -159,7 +184,6 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
     if (!ctx) return;
 
     if (analysisResult) {
-      // 1. Extract base image pixel buffer
       const tempCanvas = document.createElement('canvas');
       tempCanvas.width = width;
       tempCanvas.height = height;
@@ -169,12 +193,10 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
       const baseImageData = tempCtx.getImageData(0, 0, width, height);
       const baseRgba = new Uint8ClampedArray(baseImageData.data);
 
-      // 2. Select active map and rendering mode
       let activeMap = analysisResult.saliencyMap;
       let activeMode: 'heatmap' | 'fog_of_war' | 'clutter' | 'heatmap_only' | 'original' = 'heatmap';
-      let activeStructure = analysisResult.structureMap;
+      const activeStructure = analysisResult.structureMap;
 
-      // Layer Inspector: "Why is it hot here?" single-feature explanatory layers
       if (activeLayer === 'learned' && analysisResult.learnedMap) {
         activeMap = analysisResult.learnedMap;
       } else if (activeLayer === 'contrast' && analysisResult.contrastMap) {
@@ -199,7 +221,6 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
         activeMode = 'original';
       }
 
-      // Render Attention Heatmap or Sub-Matrix RGBA buffer via saliency engine
       const compositedRgba = renderAttentionHeatmapRGBA(
         baseRgba,
         activeMap,
@@ -216,7 +237,6 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
         }
       );
 
-      // 3. Put pixel-composited ImageData directly to Canvas
       const imageData = new ImageData(
         new Uint8ClampedArray(compositedRgba),
         analysisResult.width,
@@ -224,28 +244,26 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
       );
       ctx.putImageData(imageData, 0, 0);
 
-      // 4. Handle Split A/B comparison wipe slider
-      if (visualMode === 'split_ab' && secondaryImageElement) {
+      // Split A/B comparison wipe
+      if (visualMode === 'split_ab') {
         const splitX = Math.round(width * splitPosition);
         ctx.save();
         ctx.beginPath();
         ctx.rect(splitX, 0, width - splitX, height);
         ctx.clip();
-        ctx.drawImage(secondaryImageElement, 0, 0, width, height);
+        ctx.drawImage(secondaryImageElement || imageElement, 0, 0, width, height);
         ctx.restore();
 
-        // Divider Line
-        ctx.strokeStyle = '#00E599';
-        ctx.lineWidth = 2;
+        ctx.strokeStyle = '#10b981';
+        ctx.lineWidth = Math.max(2, Math.round(width * 0.002));
         ctx.beginPath();
         ctx.moveTo(splitX, 0);
         ctx.lineTo(splitX, height);
         ctx.stroke();
 
-        // Divider Handle
-        ctx.fillStyle = '#00E599';
+        ctx.fillStyle = '#10b981';
         ctx.beginPath();
-        ctx.arc(splitX, height / 2, 8, 0, Math.PI * 2);
+        ctx.arc(splitX, height / 2, Math.max(7, Math.round(width * 0.008)), 0, Math.PI * 2);
         ctx.fill();
       }
     } else {
@@ -256,6 +274,7 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
     imageElement,
     analysisResult,
     visualMode,
+    activeLayer,
     colormapTheme,
     heatmapOpacity,
     fogThreshold,
@@ -265,11 +284,10 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
     showContours,
   ]);
 
-  // Mouse wheel cursor-centered zoom
+  // Mouse wheel zoom
   const handleWheel = (e: React.WheelEvent) => {
-    e.preventDefault();
     const zoomFactor = e.deltaY < 0 ? 1.12 : 0.88;
-    setZoom((prev) => Math.max(0.25, Math.min(4.0, Number((prev * zoomFactor).toFixed(2)))));
+    setZoom((prev) => Math.max(0.2, Math.min(4.0, Number((prev * zoomFactor).toFixed(2)))));
   };
 
   // Convert client viewport coordinates to image pixel space
@@ -287,17 +305,32 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
     };
   };
 
-  // Pointer Down handler
   const handlePointerDown = (e: React.PointerEvent) => {
-    // Space or Middle-click or tool=pan initiates viewport pan
-    if (e.button === 1 || activeTool === 'pan') {
-      setIsPanning(true);
-      setPanStart({ x: e.clientX - pan.x, y: e.clientY - pan.y });
-      (e.target as HTMLElement).setPointerCapture(e.pointerId);
+    // Ignore clicks originating on floating UI toolbars
+    if ((e.target as HTMLElement).closest('[data-canvas-ui="true"]')) return;
+
+    activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    // Two-finger pinch gesture on touch devices
+    if (activePointersRef.current.size === 2) {
+      const pts = Array.from(activePointersRef.current.values());
+      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      pinchStartRef.current = { dist, zoom };
+      setDrawingBox(null);
+      setDraggingAoi(null);
+      setIsPanning(false);
       return;
     }
 
-    if (e.button !== 0) return;
+    // Middle-click or pan tool initiates viewport pan
+    if (e.button === 1 || activeTool === 'pan') {
+      setIsPanning(true);
+      setPanStart({ x: e.clientX - pan.x, y: e.clientY - pan.y });
+      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      return;
+    }
+
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
 
     const imgCoord = clientToImageCoords(e.clientX, e.clientY);
 
@@ -308,18 +341,20 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
         currentX: imgCoord.x,
         currentY: imgCoord.y,
       });
-      (e.target as HTMLElement).setPointerCapture(e.pointerId);
+      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
       return;
     }
 
-    // Check if clicked inside existing AOI
-    const clickedAoi = [...aois].reverse().find(
-      (a) =>
-        imgCoord.x >= a.x &&
-        imgCoord.x <= a.x + a.width &&
-        imgCoord.y >= a.y &&
-        imgCoord.y <= a.y + a.height
-    );
+    // Check if tapped/clicked inside existing AOI
+    const clickedAoi = [...aois]
+      .reverse()
+      .find(
+        (a) =>
+          imgCoord.x >= a.x &&
+          imgCoord.x <= a.x + a.width &&
+          imgCoord.y >= a.y &&
+          imgCoord.y <= a.y + a.height
+      );
 
     if (clickedAoi) {
       onSelectAoi(clickedAoi.id);
@@ -328,14 +363,34 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
         offsetX: imgCoord.x - clickedAoi.x,
         offsetY: imgCoord.y - clickedAoi.y,
       });
-      (e.target as HTMLElement).setPointerCapture(e.pointerId);
+      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     } else {
       onSelectAoi(null);
+      // On touchscreens, dragging empty canvas in Select mode smoothly pans!
+      if (e.pointerType === 'touch') {
+        setIsPanning(true);
+        setPanStart({ x: e.clientX - pan.x, y: e.clientY - pan.y });
+        (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      }
     }
   };
 
-  // Pointer Move handler
   const handlePointerMove = (e: React.PointerEvent) => {
+    if (activePointersRef.current.has(e.pointerId)) {
+      activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    }
+
+    // Handle active pinch-to-zoom
+    if (activePointersRef.current.size === 2 && pinchStartRef.current) {
+      const pts = Array.from(activePointersRef.current.values());
+      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      if (pinchStartRef.current.dist > 10) {
+        const nextZoom = pinchStartRef.current.zoom * (dist / pinchStartRef.current.dist);
+        setZoom(Math.max(0.2, Math.min(4.0, Number(nextZoom.toFixed(2)))));
+      }
+      return;
+    }
+
     if (isPanning) {
       setPan({ x: e.clientX - panStart.x, y: e.clientY - panStart.y });
       return;
@@ -343,20 +398,23 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
 
     const imgCoord = clientToImageCoords(e.clientX, e.clientY);
 
-    // Update Inspection HUD
-    if (analysisResult && imgCoord.x >= 0 && imgCoord.x < analysisResult.width && imgCoord.y >= 0 && imgCoord.y < analysisResult.height) {
+    if (
+      analysisResult &&
+      imgCoord.x >= 0 &&
+      imgCoord.x < analysisResult.width &&
+      imgCoord.y >= 0 &&
+      imgCoord.y < analysisResult.height
+    ) {
       const idx = imgCoord.y * analysisResult.width + imgCoord.x;
       const att = Number(((analysisResult.saliencyMap[idx] || 0) * 100).toFixed(1));
       setCursorPos({ x: imgCoord.x, y: imgCoord.y, attentionPct: att });
     }
 
-    // Active AOI Drawing
     if (drawingBox) {
       setDrawingBox((prev) => (prev ? { ...prev, currentX: imgCoord.x, currentY: imgCoord.y } : null));
       return;
     }
 
-    // Active AOI Dragging with 60fps telemetry recalculation
     if (draggingAoi && analysisResult) {
       const targetAoi = aois.find((a) => a.id === draggingAoi.id);
       if (targetAoi) {
@@ -389,12 +447,16 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
     }
   };
 
-  // Pointer Up handler
   const handlePointerUp = (e: React.PointerEvent) => {
+    activePointersRef.current.delete(e.pointerId);
+    if (activePointersRef.current.size < 2) {
+      pinchStartRef.current = null;
+    }
+
     if (isPanning) {
       setIsPanning(false);
       try {
-        (e.target as HTMLElement).releasePointerCapture(e.pointerId);
+        (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
       } catch {}
       return;
     }
@@ -416,12 +478,12 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
 
         const newAoi: AOIRegion = {
           id: `aoi_custom_${Date.now()}`,
-          label: `Custom Target ${aois.length + 1}`,
+          label: `Target ${aois.length + 1}`,
           x,
           y,
           width: w,
           height: h,
-          color: '#00E599',
+          color: '#10b981',
           shareOfAttention: metrics.shareOfAttention,
           noticeability: metrics.noticeability,
           ttffMs: metrics.ttffMs,
@@ -431,11 +493,12 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
         onUpdateAOIs([...aois, newAoi]);
         onSelectAoi(newAoi.id);
         setActiveTool('select');
+        toast.success(`Added "${newAoi.label}" (${metrics.shareOfAttention}% attention)`);
       }
 
       setDrawingBox(null);
       try {
-        (e.target as HTMLElement).releasePointerCapture(e.pointerId);
+        (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
       } catch {}
       return;
     }
@@ -443,37 +506,59 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
     if (draggingAoi) {
       setDraggingAoi(null);
       try {
-        (e.target as HTMLElement).releasePointerCapture(e.pointerId);
+        (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
       } catch {}
     }
   };
 
-  // Delete selected AOI on Backspace / Delete
+  // Keyboard shortcuts
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+
       if ((e.key === 'Backspace' || e.key === 'Delete') && selectedAoiId) {
         onUpdateAOIs(aois.filter((a) => a.id !== selectedAoiId));
         onSelectAoi(null);
       } else if (e.key === 'Escape') {
         onSelectAoi(null);
         setDrawingBox(null);
+        setActiveTool('select');
+      } else if (e.key === 'v' || e.key === 'V') {
+        setActiveTool('select');
+      } else if (e.key === 'a' || e.key === 'A') {
+        setActiveTool('draw_aoi');
+      } else if (e.key === 'h' || e.key === 'H') {
+        setActiveTool('pan');
+      } else if (e.key === '0') {
+        handleFitToScreen();
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [selectedAoiId, aois, onUpdateAOIs, onSelectAoi]);
+  }, [selectedAoiId, aois, onUpdateAOIs, onSelectAoi, handleFitToScreen]);
 
   const selectedAoi = aois.find((a) => a.id === selectedAoiId);
+
+  const colorbarGradient =
+    colormapTheme === 'turbo'
+      ? 'linear-gradient(to right, #30123b, #28bceb, #a4fc3c, #fb7e21, #7a0403)'
+      : colormapTheme === 'inferno'
+      ? 'linear-gradient(to right, #0a0723, #84206b, #e55c30, #fcffa4)'
+      : colormapTheme === 'viridis'
+      ? 'linear-gradient(to right, #440154, #31688e, #35b779, #fde725)'
+      : 'linear-gradient(to right, #002080 0%, #00b4ff 22%, #00e676 45%, #ffe600 68%, #ff5a00 86%, #ff0f0f 96%, #fff5dc 100%)';
 
   return (
     <div
       ref={containerRef}
-      className="relative flex-1 w-full h-full bg-[#08090E] overflow-hidden select-none flex items-center justify-center"
+      className="relative flex-1 w-full h-full bg-background overflow-hidden select-none touch-none flex items-center justify-center"
       onWheel={handleWheel}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerUp}
       style={{
         cursor:
           isPanning || activeTool === 'pan'
@@ -483,9 +568,19 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
             : 'default',
       }}
     >
+      {/* Subtle architectural dot grid backdrop */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 opacity-[0.07] dark:opacity-[0.09]"
+        style={{
+          backgroundImage: 'radial-gradient(currentColor 1px, transparent 1px)',
+          backgroundSize: '20px 20px',
+        }}
+      />
+
       {/* Viewport Canvas Layer */}
       <div
-        className="relative transition-transform duration-75 ease-out"
+        className="relative will-change-transform"
         style={{
           transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
           transformOrigin: 'center center',
@@ -494,10 +589,10 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
         <canvas
           id="attentix-viewport-canvas"
           ref={canvasRef}
-          className="block shadow-2xl rounded-sm border border-white/10"
+          className="block shadow-2xl rounded-sm border border-border"
         />
 
-        {/* SVG Interactive Overlays (Scanpath + AOIs simultaneously on top of live heatmap) */}
+        {/* SVG Interactive Overlays (Scanpath + AOIs) */}
         {imageElement && (
           <svg
             className="absolute inset-0 w-full h-full pointer-events-none"
@@ -507,83 +602,51 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
             {(showScanpathOverlay || visualMode === 'scanpath') &&
               analysisResult &&
               analysisResult.fixations &&
-              analysisResult.fixations.length > 0 && (() => {
-                const maxTime = visualMode === 'scanpath' ? (scrubberTimeSec ?? 5.0) * 1000 : Infinity;
+              analysisResult.fixations.length > 0 &&
+              (() => {
+                const maxTime =
+                  scrubberTimeSec !== undefined ? scrubberTimeSec * 1000 : Infinity;
                 const activeFixations = analysisResult.fixations.filter((f) => f.ttffMs <= maxTime);
                 return (
                   <g className="scanpath-layer" aria-label="Predicted Saccadic Scanpath">
-                    {/* Saccade Trajectory Vectors */}
                     {activeFixations.map((f, i) => {
                       if (i === 0) return null;
                       const prev = activeFixations[i - 1];
                       return (
-                        <g key={`saccade-${i}`}>
-                          <line
-                            x1={prev.x}
-                            y1={prev.y}
-                            x2={f.x}
-                            y2={f.y}
-                            stroke="#00E599"
-                            strokeWidth={2.5}
-                            strokeDasharray="6 3"
-                            opacity={0.85}
-                          />
-                        </g>
+                        <line
+                          key={`saccade-${i}`}
+                          x1={prev.x}
+                          y1={prev.y}
+                          x2={f.x}
+                          y2={f.y}
+                          stroke="#10b981"
+                          strokeWidth={2.5}
+                          strokeDasharray="6 3"
+                          opacity={0.85}
+                        />
                       );
                     })}
 
-                    {/* Numbered Fixation Circles + Dwell Badges */}
                     {activeFixations.map((f) => (
                       <g key={`fixation-${f.order}`} transform={`translate(${f.x}, ${f.y})`}>
-                        {/* Outer Foveal Radius Halo */}
                         <circle
                           r={Math.max(14, f.radius)}
-                          fill="rgba(0, 229, 153, 0.12)"
-                          stroke="#00E599"
+                          fill="rgba(16, 185, 129, 0.14)"
+                          stroke="#10b981"
                           strokeWidth={1.5}
                           strokeDasharray="4 2"
                         />
-                        {/* Core Node */}
-                        <circle
-                          r={12}
-                          fill="#11131C"
-                          stroke="#00E599"
-                          strokeWidth={2}
-                        />
-                        {/* Order Number */}
+                        <circle r={12} fill="#0b0d14" stroke="#10b981" strokeWidth={2} />
                         <text
                           textAnchor="middle"
                           dy=".35em"
-                          fill="#00E599"
+                          fill="#10b981"
                           fontSize={11}
                           fontWeight="bold"
                           fontFamily="monospace"
                         >
                           {f.order}
                         </text>
-                        {/* Predicted Fixation Label (Nominal, no fabricated duration) */}
-                        <g transform={`translate(${16}, ${-10})`}>
-                          <rect
-                            x={0}
-                            y={0}
-                            width={32}
-                            height={16}
-                            rx={3}
-                            fill="#11131C"
-                            stroke="#00E599"
-                            strokeWidth={0.8}
-                            opacity={0.92}
-                          />
-                          <text
-                            x={4}
-                            y={11}
-                            fill="#A1A1AA"
-                            fontSize={8}
-                            fontFamily="monospace"
-                          >
-                            #{f.order}
-                          </text>
-                        </g>
                       </g>
                     ))}
                   </g>
@@ -596,49 +659,46 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
                 const isSelected = aoi.id === selectedAoiId;
                 return (
                   <g key={aoi.id}>
-                    {/* Bounding Box */}
                     <rect
                       x={aoi.x}
                       y={aoi.y}
                       width={aoi.width}
                       height={aoi.height}
-                      fill={isSelected ? `${aoi.color}25` : `${aoi.color}10`}
+                      fill={isSelected ? `${aoi.color}28` : `${aoi.color}12`}
                       stroke={aoi.color}
                       strokeWidth={isSelected ? 2.5 : 1.5}
                       strokeDasharray={isSelected ? 'none' : '4 2'}
                     />
 
-                    {/* Corner Handles for selected AOI */}
                     {isSelected && (
                       <>
-                        <circle cx={aoi.x} cy={aoi.y} r={4} fill={aoi.color} />
-                        <circle cx={aoi.x + aoi.width} cy={aoi.y} r={4} fill={aoi.color} />
-                        <circle cx={aoi.x} cy={aoi.y + aoi.height} r={4} fill={aoi.color} />
-                        <circle cx={aoi.x + aoi.width} cy={aoi.y + aoi.height} r={4} fill={aoi.color} />
+                        <circle cx={aoi.x} cy={aoi.y} r={4.5} fill={aoi.color} />
+                        <circle cx={aoi.x + aoi.width} cy={aoi.y} r={4.5} fill={aoi.color} />
+                        <circle cx={aoi.x} cy={aoi.y + aoi.height} r={4.5} fill={aoi.color} />
+                        <circle cx={aoi.x + aoi.width} cy={aoi.y + aoi.height} r={4.5} fill={aoi.color} />
                       </>
                     )}
 
-                    {/* Floating Metric Badge */}
                     <g transform={`translate(${aoi.x}, ${Math.max(0, aoi.y - 24)})`}>
                       <rect
                         x={0}
                         y={0}
-                        width={Math.max(120, aoi.label.length * 8 + 60)}
+                        width={Math.max(120, aoi.label.length * 7.5 + 58)}
                         height={20}
                         rx={4}
-                        fill="#11131C"
+                        fill="#0b0d14"
                         stroke={aoi.color}
                         strokeWidth={1}
                       />
                       <text
-                        x={6}
-                        y={14}
+                        x={7}
+                        y={13.5}
                         fill="#FFFFFF"
                         fontFamily="monospace"
                         fontSize={10}
                         fontWeight="600"
                       >
-                        {aoi.label} • {aoi.shareOfAttention}%
+                        {aoi.label} · {aoi.shareOfAttention}%
                       </text>
                     </g>
                   </g>
@@ -652,8 +712,8 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
                 y={Math.min(drawingBox.startY, drawingBox.currentY)}
                 width={Math.abs(drawingBox.currentX - drawingBox.startX)}
                 height={Math.abs(drawingBox.currentY - drawingBox.startY)}
-                fill="rgba(0, 229, 153, 0.2)"
-                stroke="#00E599"
+                fill="rgba(16, 185, 129, 0.2)"
+                stroke="#10b981"
                 strokeWidth={2}
                 strokeDasharray="6 3"
               />
@@ -662,218 +722,233 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
         )}
       </div>
 
-      {/* Floating Canvas Toolbar */}
-      <div className="absolute top-2.5 sm:top-4 left-2 sm:left-6 max-w-[calc(100vw-1rem)] sm:max-w-none overflow-x-auto z-20 flex items-center gap-1.5 p-1 bg-[#11131C]/90 backdrop-blur-md rounded-lg border border-white/10 shadow-xl">
-        <button
-          onClick={() => setActiveTool('select')}
-          className={`p-2 rounded-md transition-colors ${
-            activeTool === 'select'
-              ? 'bg-[#00E599] text-[#08090E]'
-              : 'text-zinc-400 hover:text-white hover:bg-white/5'
-          }`}
-          title="Select / Drag Tool (V)"
-        >
-          <MousePointer className="w-4 h-4" />
-        </button>
-        <button
-          onClick={() => setActiveTool('draw_aoi')}
-          className={`p-2 rounded-md transition-colors ${
-            activeTool === 'draw_aoi'
-              ? 'bg-[#00E599] text-[#08090E]'
-              : 'text-zinc-400 hover:text-white hover:bg-white/5'
-          }`}
-          title="Draw Area of Interest (A)"
-        >
-          <Square className="w-4 h-4" />
-        </button>
-        <button
-          onClick={() => setActiveTool('pan')}
-          className={`p-2 rounded-md transition-colors ${
-            activeTool === 'pan'
-              ? 'bg-[#00E599] text-[#08090E]'
-              : 'text-zinc-400 hover:text-white hover:bg-white/5'
-          }`}
-          title="Pan Viewport (Space+Drag)"
-        >
-          <Hand className="w-4 h-4" />
-        </button>
+      {/* Floating Canvas Toolbar (Touch-Friendly Shadcn Buttons) */}
+      <div
+        data-canvas-ui="true"
+        className="absolute top-3 left-1/2 -translate-x-1/2 lg:left-4 lg:translate-x-0 z-20 flex items-center gap-1 rounded-lg border border-border bg-card/95 backdrop-blur-md p-1 shadow-lg max-w-[calc(100vw-1.5rem)] overflow-x-auto no-scrollbar"
+      >
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant={activeTool === 'select' ? 'default' : 'ghost'}
+              size="icon"
+              className="h-9 w-9 sm:h-8 sm:w-8 shrink-0"
+              onClick={() => setActiveTool('select')}
+            >
+              <MousePointer className="h-4 w-4" />
+              <span className="sr-only">Select Tool</span>
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>Select & Move AOIs (V)</TooltipContent>
+        </Tooltip>
 
-        <div className="w-[1px] h-5 bg-white/10 mx-1" />
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant={activeTool === 'draw_aoi' ? 'default' : 'ghost'}
+              size="icon"
+              className="h-9 w-9 sm:h-8 sm:w-8 shrink-0"
+              onClick={() => setActiveTool('draw_aoi')}
+            >
+              <Square className="h-4 w-4" />
+              <span className="sr-only">Draw AOI Tool</span>
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>Draw Area of Interest (A)</TooltipContent>
+        </Tooltip>
 
-        {/* Scanpath Layer Toggle */}
-        <button
-          onClick={() => handleToggleScanpath(!showScanpathOverlay)}
-          className={`p-2 rounded-md transition-colors ${
-            showScanpathOverlay
-              ? 'bg-[#00E599]/20 text-[#00E599] border border-[#00E599]/40'
-              : 'text-zinc-500 hover:text-white hover:bg-white/5'
-          }`}
-          title="Toggle Gaze Scanpath Overlay"
-        >
-          <Footprints className="w-4 h-4" />
-        </button>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant={activeTool === 'pan' ? 'default' : 'ghost'}
+              size="icon"
+              className="h-9 w-9 sm:h-8 sm:w-8 shrink-0"
+              onClick={() => setActiveTool('pan')}
+            >
+              <Hand className="h-4 w-4" />
+              <span className="sr-only">Pan Tool</span>
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>Pan Viewport (H)</TooltipContent>
+        </Tooltip>
 
-        {/* AOI Layer Toggle */}
-        <button
-          onClick={() => handleToggleAoi(!showAoiOverlay)}
-          className={`p-2 rounded-md transition-colors ${
-            showAoiOverlay
-              ? 'bg-[#00E599]/20 text-[#00E599] border border-[#00E599]/40'
-              : 'text-zinc-500 hover:text-white hover:bg-white/5'
-          }`}
-          title="Toggle AOI Bounding Boxes"
-        >
-          <Layers className="w-4 h-4" />
-        </button>
+        <Separator orientation="vertical" className="h-5 mx-0.5" />
 
-        {/* 5-Matrix Diagnostic Quick Switcher */}
-        {onChangeVisualMode && (
-          <>
-            <div className="w-[1px] h-5 bg-white/10 mx-1" />
-            <div className="flex items-center gap-1 bg-[#08090E] p-0.5 rounded border border-white/10 text-[10px] font-mono">
-              <button
-                onClick={() => onChangeVisualMode('heatmap')}
-                className={`px-1.5 py-1 rounded transition-colors ${
-                  visualMode === 'heatmap' ? 'bg-[#00E599] text-[#08090E] font-bold' : 'text-zinc-400 hover:text-white'
-                }`}
-                title="Unified Attention Heatmap (Fused 5-Matrix)"
-              >
-                HEAT
-              </button>
-              <button
-                onClick={() => onChangeVisualMode('cognitive_load')}
-                className={`px-1.5 py-1 rounded transition-colors ${
-                  visualMode === 'cognitive_load' ? 'bg-[#00E599] text-[#08090E] font-bold' : 'text-zinc-400 hover:text-white'
-                }`}
-                title="Tri-Factor Cognitive Load Heatmap (Color + Shape + Text)"
-              >
-                COG
-              </button>
-              <button
-                onClick={() => onChangeVisualMode('text_density')}
-                className={`px-1.5 py-1 rounded transition-colors ${
-                  visualMode === 'text_density' ? 'bg-[#00E599] text-[#08090E] font-bold' : 'text-zinc-400 hover:text-white'
-                }`}
-                title="Text & Typography Stroke Density Map"
-              >
-                TXT
-              </button>
-              <button
-                onClick={() => onChangeVisualMode('shape_contour')}
-                className={`px-1.5 py-1 rounded transition-colors ${
-                  visualMode === 'shape_contour' ? 'bg-[#00E599] text-[#08090E] font-bold' : 'text-zinc-400 hover:text-white'
-                }`}
-                title="Shape & Contour Orientation Map"
-              >
-                SHP
-              </button>
-              <button
-                onClick={() => onChangeVisualMode('cluster_mass')}
-                className={`px-1.5 py-1 rounded transition-colors ${
-                  visualMode === 'cluster_mass' ? 'bg-[#00E599] text-[#08090E] font-bold' : 'text-zinc-400 hover:text-white'
-                }`}
-                title="Color Uniqueness & Local Cluster Mass Map"
-              >
-                CLU
-              </button>
-              <button
-                onClick={() => onChangeVisualMode('clutter')}
-                className={`px-1.5 py-1 rounded transition-colors ${
-                  visualMode === 'clutter' ? 'bg-[#00E599] text-[#08090E] font-bold' : 'text-zinc-400 hover:text-white'
-                }`}
-                title="Sobel Edge Orientation & Clutter Map"
-              >
-                STR
-              </button>
-            </div>
-          </>
-        )}
+        {/* Quick Mobile Overlay Toggles */}
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant={showScanpathOverlay ? 'secondary' : 'ghost'}
+              size="icon"
+              className={cn(
+                'h-9 w-9 sm:h-8 sm:w-8 shrink-0 lg:hidden',
+                showScanpathOverlay && 'text-primary'
+              )}
+              onClick={() => handleToggleScanpath(!showScanpathOverlay)}
+            >
+              <Footprints className="h-4 w-4" />
+              <span className="sr-only">Toggle Scanpath</span>
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>Toggle Scanpath</TooltipContent>
+        </Tooltip>
 
-        <div className="w-[1px] h-5 bg-white/10 mx-1" />
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant={showAoiOverlay ? 'secondary' : 'ghost'}
+              size="icon"
+              className={cn(
+                'h-9 w-9 sm:h-8 sm:w-8 shrink-0 lg:hidden',
+                showAoiOverlay && 'text-primary'
+              )}
+              onClick={() => handleToggleAoi(!showAoiOverlay)}
+            >
+              <Layers className="h-4 w-4" />
+              <span className="sr-only">Toggle AOI Boxes</span>
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>Toggle AOI Boxes</TooltipContent>
+        </Tooltip>
 
-        <button
-          onClick={() => setZoom((z) => Math.min(4.0, Number((z * 1.2).toFixed(2))))}
-          className="p-2 rounded-md text-zinc-400 hover:text-white hover:bg-white/5 transition-colors"
-          title="Zoom In (+)"
-        >
-          <ZoomIn className="w-4 h-4" />
-        </button>
-        <button
-          onClick={() => setZoom((z) => Math.max(0.25, Number((z * 0.8).toFixed(2))))}
-          className="p-2 rounded-md text-zinc-400 hover:text-white hover:bg-white/5 transition-colors"
-          title="Zoom Out (-)"
-        >
-          <ZoomOut className="w-4 h-4" />
-        </button>
-        <button
-          onClick={handleFitToScreen}
-          className="p-2 rounded-md text-zinc-400 hover:text-white hover:bg-white/5 transition-colors"
-          title="Fit to Screen (0)"
-        >
-          <Maximize2 className="w-4 h-4" />
-        </button>
-        <button
-          onClick={() => {
-            setZoom(1.0);
-            setPan({ x: 0, y: 0 });
-          }}
-          className="p-2 rounded-md text-zinc-400 hover:text-white hover:bg-white/5 transition-colors"
-          title="Reset View"
-        >
-          <RotateCcw className="w-4 h-4" />
-        </button>
+        <Separator orientation="vertical" className="h-5 mx-0.5 lg:hidden" />
+
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="h-9 w-9 sm:h-8 sm:w-8 shrink-0"
+              onClick={() => setZoom((z) => Math.min(4.0, Number((z * 1.2).toFixed(2))))}
+            >
+              <ZoomIn className="h-4 w-4" />
+              <span className="sr-only">Zoom In</span>
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>Zoom In</TooltipContent>
+        </Tooltip>
+
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="h-9 w-9 sm:h-8 sm:w-8 shrink-0"
+              onClick={() => setZoom((z) => Math.max(0.2, Number((z * 0.8).toFixed(2))))}
+            >
+              <ZoomOut className="h-4 w-4" />
+              <span className="sr-only">Zoom Out</span>
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>Zoom Out</TooltipContent>
+        </Tooltip>
+
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="h-9 w-9 sm:h-8 sm:w-8 shrink-0"
+              onClick={handleFitToScreen}
+            >
+              <Maximize2 className="h-4 w-4" />
+              <span className="sr-only">Fit to Screen</span>
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>Fit to Screen (0)</TooltipContent>
+        </Tooltip>
+
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="hidden sm:inline-flex h-8 w-8 shrink-0"
+              onClick={() => {
+                setZoom(1.0);
+                setPan({ x: 0, y: 0 });
+              }}
+            >
+              <RotateCcw className="h-4 w-4" />
+              <span className="sr-only">Reset 100%</span>
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>Reset to 100%</TooltipContent>
+        </Tooltip>
 
         {selectedAoi && (
           <>
-            <div className="w-[1px] h-5 bg-white/10 mx-1" />
-            <button
-              onClick={() => {
-                onUpdateAOIs(aois.filter((a) => a.id !== selectedAoi.id));
-                onSelectAoi(null);
-              }}
-              className="p-2 rounded-md text-rose-400 hover:text-white hover:bg-rose-500/20 transition-colors"
-              title="Delete Selected AOI (Del)"
-            >
-              <Trash2 className="w-4 h-4" />
-            </button>
+            <Separator orientation="vertical" className="h-5 mx-0.5" />
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  className="h-9 w-9 sm:h-8 sm:w-8 shrink-0 text-destructive hover:text-destructive hover:bg-destructive/10"
+                  onClick={() => {
+                    onUpdateAOIs(aois.filter((a) => a.id !== selectedAoi.id));
+                    onSelectAoi(null);
+                  }}
+                >
+                  <Trash2 className="h-4 w-4" />
+                  <span className="sr-only">Delete Selected AOI</span>
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>Delete Selected AOI (Del)</TooltipContent>
+            </Tooltip>
           </>
         )}
       </div>
 
-      {/* Floating Bottom HUD Badge */}
-      <div className="absolute bottom-4 left-6 z-20 flex items-center gap-3 px-3 py-1.5 bg-[#11131C]/90 backdrop-blur-md rounded-md border border-white/10 text-xs font-mono text-zinc-300 shadow-lg">
-        <span className="text-zinc-500">ZOOM</span>
-        <span className="text-emerald-400 font-semibold">{Math.round(zoom * 100)}%</span>
-        {cursorPos && (
-          <>
-            <span className="text-zinc-600">•</span>
-            <span className="text-zinc-500">X:</span> {cursorPos.x}
-            <span className="text-zinc-500 ml-1">Y:</span> {cursorPos.y}
-            <span className="text-zinc-600">•</span>
-            <span className="text-zinc-500">ATTN:</span>
-            <span className="text-emerald-400 font-semibold">{cursorPos.attentionPct}%</span>
-          </>
-        )}
-      </div>
-
-      {/* Live Thermal Colorbar Legend (Percentile Rank Scale, Display Transfer Function Separate from saliencyRaw) */}
-      <div className="absolute bottom-4 right-6 z-20 hidden md:flex items-center gap-2.5 px-3.5 py-2 bg-[#11131C]/90 backdrop-blur-md rounded-md border border-white/10 text-xs font-mono text-zinc-300 shadow-xl" title="Display uses percentile rank transfer function. AOIs and metrics are computed strictly on raw unclipped saliency tensors.">
-        <span className="text-zinc-400 font-semibold text-[11px]">p50</span>
+      {/* Draw AOI Mode Guidance */}
+      {activeTool === 'draw_aoi' && (
         <div
-          className="w-36 h-2.5 rounded-full border border-white/20 shadow-inner"
-          style={{
-            background:
-              colormapTheme === 'turbo'
-                ? 'linear-gradient(to right, #30123b, #28bceb, #a4fc3c, #fb7e21, #7a0403)'
-                : colormapTheme === 'inferno'
-                ? 'linear-gradient(to right, #0a0723, #84206b, #e55c30, #fcffa4)'
-                : colormapTheme === 'viridis'
-                ? 'linear-gradient(to right, #440154, #31688e, #35b779, #fde725)'
-                : 'linear-gradient(to right, #002080 0%, #00b4ff 22%, #00e676 45%, #ffe600 68%, #ff5a00 86%, #ff0f0f 96%, #fff5dc 100%)',
-          }}
+          data-canvas-ui="true"
+          className="pointer-events-none absolute top-16 left-1/2 -translate-x-1/2 z-20 rounded-md border border-primary/40 bg-card/95 backdrop-blur-md px-3 py-1.5 text-xs font-medium text-foreground shadow-md whitespace-nowrap"
+        >
+          Drag across the image to measure a new Area of Interest
+        </div>
+      )}
+
+      {/* Bottom Left Zoom & Pixel Telemetry HUD */}
+      <div
+        data-canvas-ui="true"
+        className="pointer-events-none absolute bottom-3 left-3 lg:left-4 z-20 flex items-center gap-2 rounded-md border border-border bg-card/90 backdrop-blur-md px-2.5 py-1.5 text-[11px] font-mono tabular-nums text-muted-foreground shadow-sm"
+      >
+        <span className="text-foreground font-semibold">{Math.round(zoom * 100)}%</span>
+        {cursorPos && (
+          <span className="hidden sm:inline-flex items-center gap-2">
+            <span aria-hidden="true">·</span>
+            <span>
+              {cursorPos.x}, {cursorPos.y}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span className="text-primary font-semibold">{cursorPos.attentionPct}%</span>
+          </span>
+        )}
+      </div>
+
+      {/* Bottom Right Percentile Colorbar Legend */}
+      <div
+        data-canvas-ui="true"
+        className="pointer-events-none absolute bottom-3 right-3 lg:right-4 z-20 hidden sm:flex items-center gap-2 rounded-md border border-border bg-card/90 backdrop-blur-md px-3 py-1.5 text-[11px] font-mono tabular-nums text-muted-foreground shadow-sm"
+      >
+        <span>p50</span>
+        <div
+          className="w-28 h-2 rounded-full border border-border/60"
+          style={{ background: colorbarGradient }}
         />
-        <span className="text-amber-400 font-semibold text-[11px]">p90</span>
-        <span className="text-red-400 font-semibold text-[11px]">p99 (Peak Hotspot)</span>
+        <span className="text-foreground font-medium">p99</span>
       </div>
     </div>
   );

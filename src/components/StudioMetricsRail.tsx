@@ -1,26 +1,29 @@
 import React, { useState } from 'react';
-import { AOIRegion, SavedAnalysisSnapshot, SaliencyTensorResult } from '../types/studio';
+import { AOIRegion, SavedAnalysisSnapshot, SaliencyTensorResult } from '@/types/studio';
+import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Progress } from '@/components/ui/progress';
+import { Separator } from '@/components/ui/separator';
+import { Skeleton } from '@/components/ui/skeleton';
 import {
-  Activity,
-  Zap,
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip';
+import {
   Target,
-  Clock,
-  Sparkles,
-  Layers,
   Trash2,
-  HelpCircle,
-  Eye,
-  TrendingUp,
-  Palette,
-  Shapes,
-  Type,
-  X,
-  Loader2,
   RotateCw,
   Bookmark,
-  ExternalLink,
   ChevronRight,
+  Edit2,
+  Check,
+  Download,
+  Activity,
 } from 'lucide-react';
+import { cn } from '@/lib/utils';
+import { toast } from 'sonner';
 
 interface StudioMetricsRailProps {
   analysis: SaliencyTensorResult | null;
@@ -29,11 +32,14 @@ interface StudioMetricsRailProps {
   onSelectAoi: (id: string | null) => void;
   selectedAoiId: string | null;
   onDeleteAoi: (id: string) => void;
+  onRenameAoi?: (id: string, newLabel: string) => void;
   onCloseMobile?: () => void;
   savedSnapshots?: SavedAnalysisSnapshot[];
   onRepeatAnalysis?: (url?: string) => void;
+  onSaveSnapshot?: (notes?: string) => void;
   onRestoreSnapshot?: (snapshot: SavedAnalysisSnapshot) => void;
   onDeleteSnapshot?: (id: string) => void;
+  embeddedInSheet?: boolean;
 }
 
 export const StudioMetricsRail: React.FC<StudioMetricsRailProps> = ({
@@ -43,53 +49,84 @@ export const StudioMetricsRail: React.FC<StudioMetricsRailProps> = ({
   onSelectAoi,
   selectedAoiId,
   onDeleteAoi,
-  onCloseMobile,
+  onRenameAoi,
   savedSnapshots = [],
   onRepeatAnalysis,
+  onSaveSnapshot,
   onRestoreSnapshot,
   onDeleteSnapshot,
+  embeddedInSheet = false,
 }) => {
-  const [activeTab, setActiveTab] = useState<'aois' | 'fixations' | 'diagnostics' | 'history'>('aois');
+  const [editingAoiId, setEditingAoiId] = useState<string | null>(null);
+  const [editAoiLabel, setEditAoiLabel] = useState('');
 
+  const handleStartRename = (e: React.MouseEvent, aoi: AOIRegion) => {
+    e.stopPropagation();
+    setEditingAoiId(aoi.id);
+    setEditAoiLabel(aoi.label);
+  };
+
+  const handleCommitRename = (e: React.FormEvent, id: string) => {
+    e.preventDefault();
+    if (editAoiLabel.trim() && onRenameAoi) {
+      onRenameAoi(id, editAoiLabel.trim());
+    }
+    setEditingAoiId(null);
+  };
+
+  const wrapperClass = cn(
+    'flex flex-col h-full w-full overflow-hidden bg-card text-card-foreground select-none',
+    !embeddedInSheet && 'lg:w-[340px] border-l border-border'
+  );
+
+  // Loading Skeleton State (when no prior analysis exists yet)
   if (!analysis) {
     return (
-      <aside className="w-full lg:w-80 bg-[#11131C] border-l border-white/10 flex flex-col h-full overflow-hidden select-none z-20">
-        <div className="p-4 border-b border-white/10 flex items-center justify-between">
-          <span className="text-[11px] font-mono text-zinc-400 uppercase tracking-wider flex items-center gap-1.5">
-            <Zap className={`w-3.5 h-3.5 ${isAnalyzing ? 'text-[#00E599]' : 'text-zinc-500'}`} />
-            Cognitive Diagnostics
-          </span>
-          {onCloseMobile && (
-            <button
-              onClick={onCloseMobile}
-              className="lg:hidden p-1 rounded hover:bg-white/10 text-zinc-400 hover:text-white"
-              title="Close sheet"
-            >
-              <X className="w-4 h-4" />
-            </button>
+      <aside className={wrapperClass}>
+        <div className="px-4 py-3.5 border-b border-border flex items-center justify-between">
+          <h2 className="text-xs font-semibold text-foreground">Cognitive Diagnostics</h2>
+          {isAnalyzing && (
+            <span className="text-xs text-muted-foreground font-mono">Computing...</span>
           )}
         </div>
 
-        <div className="flex-1 flex flex-col items-center justify-center p-6 text-center">
-          {isAnalyzing ? (
-            <div className="flex flex-col items-center max-w-[240px]">
-              <div className="relative mb-4">
-                <div className="w-12 h-12 rounded-full border-2 border-[#00E599]/20 border-t-[#00E599] animate-spin" />
-                <Activity className="w-5 h-5 text-[#00E599] absolute inset-0 m-auto animate-pulse" />
+        {isAnalyzing ? (
+          <div className="p-4 space-y-5">
+            <div className="grid grid-cols-2 gap-4">
+              <div className="space-y-2">
+                <Skeleton className="h-3.5 w-20" />
+                <Skeleton className="h-8 w-16" />
+                <Skeleton className="h-1.5 w-full" />
               </div>
-              <p className="text-sm font-medium text-zinc-200">Computing Saliency Map</p>
-              <p className="text-xs text-zinc-500 mt-1.5 leading-relaxed">
-                Executing multi-pass neural ensemble and calculating cognitive hierarchy metrics...
-              </p>
+              <div className="space-y-2">
+                <Skeleton className="h-3.5 w-24" />
+                <Skeleton className="h-8 w-16" />
+                <Skeleton className="h-1.5 w-full" />
+              </div>
             </div>
-          ) : (
-            <div className="flex flex-col items-center text-zinc-500 text-xs">
-              <Activity className="w-8 h-8 opacity-30 mb-2" />
-              <p>No active saliency tensor computed.</p>
-              <p className="text-[11px] text-zinc-600 mt-1">Upload an asset or choose a benchmark to start.</p>
+            <Separator />
+            <div className="space-y-3">
+              <Skeleton className="h-3.5 w-32" />
+              <Skeleton className="h-6 w-full" />
+              <Skeleton className="h-6 w-full" />
+              <Skeleton className="h-6 w-full" />
             </div>
-          )}
-        </div>
+            <Separator />
+            <div className="space-y-2">
+              <Skeleton className="h-9 w-full" />
+              <Skeleton className="h-16 w-full" />
+              <Skeleton className="h-16 w-full" />
+            </div>
+          </div>
+        ) : (
+          <div className="flex-1 flex flex-col items-center justify-center p-6 text-center">
+            <Activity className="h-8 w-8 text-muted-foreground/40 mb-3" />
+            <p className="text-sm font-medium text-foreground">No active analysis</p>
+            <p className="text-xs text-muted-foreground mt-1 max-w-[220px]">
+              Upload an image, capture a URL, or select a procedural benchmark to compute attention metrics.
+            </p>
+          </div>
+        )}
       </aside>
     );
   }
@@ -99,563 +136,525 @@ export const StudioMetricsRail: React.FC<StudioMetricsRailProps> = ({
 
   const clarityStatus =
     clarityScore >= 75
-      ? { label: 'Optimal Hierarchy', color: 'text-emerald-400 bg-emerald-500/10 border-emerald-500/30' }
+      ? { label: 'Optimal hierarchy', textClass: 'text-emerald-600 dark:text-emerald-400', barClass: 'bg-emerald-500' }
       : clarityScore >= 50
-      ? { label: 'Moderate Hierarchy', color: 'text-amber-400 bg-amber-500/10 border-amber-500/30' }
-      : { label: 'Visual Clutter Warning', color: 'text-rose-400 bg-rose-500/10 border-rose-500/30' };
+      ? { label: 'Moderate hierarchy', textClass: 'text-amber-600 dark:text-amber-400', barClass: 'bg-amber-500' }
+      : { label: 'Visual clutter warning', textClass: 'text-rose-600 dark:text-rose-400', barClass: 'bg-rose-500' };
 
   const loadStatus =
     cognitiveLoad <= 40
-      ? { label: 'Low Friction', color: 'text-emerald-400 bg-emerald-500/10 border-emerald-500/30' }
+      ? { label: 'Low friction', textClass: 'text-emerald-600 dark:text-emerald-400', barClass: 'bg-emerald-500' }
       : cognitiveLoad <= 70
-      ? { label: 'Moderate Friction', color: 'text-amber-400 bg-amber-500/10 border-amber-500/30' }
-      : { label: 'High Cognitive Load', color: 'text-rose-400 bg-rose-500/10 border-rose-500/30' };
+      ? { label: 'Moderate friction', textClass: 'text-amber-600 dark:text-amber-400', barClass: 'bg-amber-500' }
+      : { label: 'High cognitive load', textClass: 'text-rose-600 dark:text-rose-400', barClass: 'bg-rose-500' };
+
+  const bundleName =
+    analysis.modelTier === 'deep_ensemble'
+      ? 'max'
+      : analysis.modelTier === 'fast_browser'
+      ? 'fast'
+      : analysis.modelTier === 'hybrid'
+      ? 'high'
+      : analysis.modelTier ?? 'high';
 
   return (
-    <aside className="w-full lg:w-80 bg-[#11131C] border-l border-white/10 flex flex-col h-full overflow-hidden select-none z-20">
-      {/* Top Scores Header */}
-      <div className="p-4 border-b border-white/10 space-y-3">
-        <div className="flex items-center justify-between">
-          <span className="text-[11px] font-mono text-zinc-400 uppercase tracking-wider flex items-center gap-1.5">
-            <Zap className="w-3.5 h-3.5 text-[#00E599]" />
-            Cognitive Diagnostics
-          </span>
-          <div className="flex items-center gap-2">
+    <aside className={wrapperClass}>
+      {/* Top Diagnostic Summary */}
+      <div className="px-4 py-3.5 space-y-4 shrink-0">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <h2 className="text-xs font-semibold text-foreground truncate">Cognitive Diagnostics</h2>
+            <span className="text-[11px] font-mono text-muted-foreground tabular-nums shrink-0">
+              {analysis.computeTimeMs ?? 24} ms
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0">
+            {onSaveSnapshot && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="h-8 w-8 text-muted-foreground hover:text-foreground"
+                    onClick={() => {
+                      onSaveSnapshot();
+                      toast.success('Snapshot saved to history');
+                    }}
+                  >
+                    <Bookmark className="h-3.5 w-3.5" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>Save analysis snapshot</TooltipContent>
+              </Tooltip>
+            )}
+
             {onRepeatAnalysis && (
-              <button
-                onClick={() => onRepeatAnalysis()}
-                disabled={isAnalyzing}
-                className="flex items-center gap-1 px-2 py-0.5 rounded bg-white/5 hover:bg-white/10 text-[10px] font-mono text-zinc-300 hover:text-white border border-white/10 transition-colors"
-                title="Repeat full UI analysis"
-              >
-                <RotateCw className={`w-3 h-3 text-[#00E599] ${isAnalyzing ? 'animate-spin' : ''}`} />
-                <span>Repeat</span>
-              </button>
-            )}
-            <span className="text-[10px] font-mono text-zinc-500">{analysis.computeTimeMs ?? 24}ms</span>
-            {onCloseMobile && (
-              <button
-                onClick={onCloseMobile}
-                className="lg:hidden p-1 rounded hover:bg-white/10 text-zinc-400 hover:text-white"
-                title="Close sheet"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="h-8 w-8 text-muted-foreground hover:text-foreground"
+                    onClick={() => onRepeatAnalysis()}
+                    disabled={isAnalyzing}
+                  >
+                    <RotateCw className={cn('h-3.5 w-3.5', isAnalyzing && 'animate-spin text-primary')} />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>Re-run analysis</TooltipContent>
+              </Tooltip>
             )}
           </div>
         </div>
 
-        <div className="grid grid-cols-2 gap-2.5">
-          {/* Clarity Score Card */}
-          <div className="bg-[#08090E] p-2.5 rounded-lg border border-white/10 flex flex-col justify-between">
-            <div className="flex items-center justify-between text-zinc-400 text-[11px]">
-              <span>Clarity Score</span>
-              <Sparkles className="w-3 h-3 text-[#00E599]" />
+        {/* Primary KPI Pair (Clean unboxed hairline layout) */}
+        <div className="grid grid-cols-2 gap-4">
+          <div className="space-y-1.5">
+            <div className="text-xs text-muted-foreground">Clarity Score</div>
+            <div className="flex items-baseline gap-0.5">
+              <span className="text-2xl font-semibold font-mono tabular-nums text-foreground">
+                {clarityScore}
+              </span>
+              <span className="text-xs font-mono text-muted-foreground">%</span>
             </div>
-            <div className="my-1.5 flex items-baseline gap-1">
-              <span className="text-2xl font-bold font-mono text-white">{clarityScore}</span>
-              <span className="text-xs text-zinc-500 font-mono">%</span>
-            </div>
-            <span
-              className={`text-[9px] px-1.5 py-0.5 rounded border font-medium truncate ${clarityStatus.color}`}
-            >
+            <Progress value={clarityScore} indicatorClassName={clarityStatus.barClass} className="h-1.5" />
+            <div className={cn('text-[11px] font-medium truncate', clarityStatus.textClass)}>
               {clarityStatus.label}
-            </span>
+            </div>
           </div>
 
-          {/* Cognitive Load Card */}
-          <div className="bg-[#08090E] p-2.5 rounded-lg border border-white/10 flex flex-col justify-between">
-            <div className="flex items-center justify-between text-zinc-400 text-[11px]">
-              <span>Cognitive Load</span>
-              <Activity className="w-3 h-3 text-rose-400" />
+          <div className="space-y-1.5">
+            <div className="text-xs text-muted-foreground">Cognitive Load</div>
+            <div className="flex items-baseline gap-0.5">
+              <span className="text-2xl font-semibold font-mono tabular-nums text-foreground">
+                {cognitiveLoad}
+              </span>
+              <span className="text-xs font-mono text-muted-foreground">%</span>
             </div>
-            <div className="my-1.5 flex items-baseline gap-1">
-              <span className="text-2xl font-bold font-mono text-white">{cognitiveLoad}</span>
-              <span className="text-xs text-zinc-500 font-mono">%</span>
-            </div>
-            <span
-              className={`text-[9px] px-1.5 py-0.5 rounded border font-medium truncate ${loadStatus.color}`}
-            >
+            <Progress value={cognitiveLoad} indicatorClassName={loadStatus.barClass} className="h-1.5" />
+            <div className={cn('text-[11px] font-medium truncate', loadStatus.textClass)}>
               {loadStatus.label}
+            </div>
+          </div>
+        </div>
+
+        <Separator />
+
+        {/* Tri-Factor Breakdown */}
+        <div className="space-y-2.5">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-medium text-foreground">Load Breakdown</span>
+            <span className="text-[11px] font-mono text-muted-foreground tabular-nums">
+              {cognitiveLoad}% total
             </span>
           </div>
-        </div>
 
-        {/* Tri-Factor Cognitive Load Breakdown (Color + Shapes + Text) */}
-        <div className="bg-[#08090E] p-2.5 rounded-lg border border-white/10 space-y-2">
-          <div className="flex items-center justify-between text-[10px] font-mono text-zinc-400">
-            <span className="uppercase tracking-wider font-semibold">Tri-Factor Load Breakdown</span>
-            <span className="text-zinc-500">{analysis.cognitiveLoadScore}% Total</span>
-          </div>
-
-          {/* 1. Color Load */}
-          <div className="space-y-1">
-            <div className="flex items-center justify-between text-[11px]">
-              <span className="flex items-center gap-1.5 text-zinc-300">
-                <Palette className="w-3 h-3 text-amber-400" />
-                Color Load
-              </span>
-              <span className="font-mono text-zinc-400 font-medium">{analysis.colorLoadScore ?? 0}%</span>
-            </div>
-            <div className="w-full h-1.5 bg-white/10 rounded-full overflow-hidden">
-              <div
-                className="h-full bg-gradient-to-r from-amber-500 to-amber-300 rounded-full transition-all duration-300"
-                style={{ width: `${Math.min(100, analysis.colorLoadScore ?? 0)}%` }}
-              />
-            </div>
-            <p className="text-[9px] text-zinc-500">Palette entropy & chromatic clash</p>
-          </div>
-
-          {/* 2. Shape & Contour Load */}
-          <div className="space-y-1 pt-0.5">
-            <div className="flex items-center justify-between text-[11px]">
-              <span className="flex items-center gap-1.5 text-zinc-300">
-                <Shapes className="w-3 h-3 text-cyan-400" />
-                Shape & Contour Load
-              </span>
-              <span className="font-mono text-zinc-400 font-medium">{analysis.shapeLoadScore ?? 0}%</span>
-            </div>
-            <div className="w-full h-1.5 bg-white/10 rounded-full overflow-hidden">
-              <div
-                className="h-full bg-gradient-to-r from-cyan-500 to-cyan-300 rounded-full transition-all duration-300"
-                style={{ width: `${Math.min(100, analysis.shapeLoadScore ?? 0)}%` }}
-              />
-            </div>
-            <p className="text-[9px] text-zinc-500">Structural edge density & orientation disorder</p>
-          </div>
-
-          {/* 3. Text & Reading Load */}
-          <div className="space-y-1 pt-0.5">
-            <div className="flex items-center justify-between text-[11px]">
-              <span className="flex items-center gap-1.5 text-zinc-300">
-                <Type className="w-3 h-3 text-rose-400" />
-                Text & Reading Load
-              </span>
-              <span className="font-mono text-zinc-400 font-medium">{analysis.textLoadScore ?? 0}%</span>
-            </div>
-            <div className="w-full h-1.5 bg-white/10 rounded-full overflow-hidden">
-              <div
-                className="h-full bg-gradient-to-r from-rose-500 to-rose-300 rounded-full transition-all duration-300"
-                style={{ width: `${Math.min(100, analysis.textLoadScore ?? 0)}%` }}
-              />
-            </div>
-            <p className="text-[9px] text-zinc-500">Typographic stroke density & reading coverage</p>
-          </div>
-        </div>
-      </div>
-
-      {/* Tabs Selector */}
-      <div className="flex items-center border-b border-white/10 bg-[#08090E]/60 text-xs">
-        <button
-          onClick={() => setActiveTab('aois')}
-          className={`flex-1 py-2 text-center border-b-2 font-medium transition-colors ${
-            activeTab === 'aois'
-              ? 'border-[#00E599] text-[#00E599]'
-              : 'border-transparent text-zinc-400 hover:text-white'
-          }`}
-        >
-          AOIs ({aois.length})
-        </button>
-        <button
-          onClick={() => setActiveTab('fixations')}
-          className={`flex-1 py-2 text-center border-b-2 font-medium transition-colors ${
-            activeTab === 'fixations'
-              ? 'border-[#00E599] text-[#00E599]'
-              : 'border-transparent text-zinc-400 hover:text-white'
-          }`}
-        >
-          Fixations ({analysis.fixations.length})
-        </button>
-        <button
-          onClick={() => setActiveTab('diagnostics')}
-          className={`flex-1 py-2 text-center border-b-2 font-medium transition-colors ${
-            activeTab === 'diagnostics'
-              ? 'border-[#00E599] text-[#00E599]'
-              : 'border-transparent text-zinc-400 hover:text-white'
-          }`}
-        >
-          Quantiles
-        </button>
-        <button
-          onClick={() => setActiveTab('history')}
-          className={`flex-1 py-2 text-center border-b-2 font-medium transition-colors ${
-            activeTab === 'history'
-              ? 'border-[#00E599] text-[#00E599]'
-              : 'border-transparent text-zinc-400 hover:text-white'
-          }`}
-          title="Saved AI Analysis Snapshots"
-        >
-          History ({savedSnapshots.length})
-        </button>
-      </div>
-
-      {/* Tab Contents */}
-      <div className="flex-1 overflow-y-auto p-3 space-y-2">
-        {/* TAB 1: AOIs */}
-        {activeTab === 'aois' && (
           <div className="space-y-2">
+            {[
+              {
+                label: 'Color & Chroma',
+                value: analysis.colorLoadScore ?? 0,
+                barClass: 'bg-amber-500',
+              },
+              {
+                label: 'Shape & Contours',
+                value: analysis.shapeLoadScore ?? 0,
+                barClass: 'bg-sky-500',
+              },
+              {
+                label: 'Text & Typography',
+                value: analysis.textLoadScore ?? 0,
+                barClass: 'bg-rose-500',
+              },
+            ].map((item) => (
+              <div key={item.label} className="space-y-1">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-muted-foreground">{item.label}</span>
+                  <span className="font-mono text-[11px] tabular-nums text-foreground font-medium">
+                    {item.value}%
+                  </span>
+                </div>
+                <Progress value={item.value} indicatorClassName={item.barClass} className="h-1.5" />
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <Separator />
+
+      {/* Detail Tabs */}
+      <Tabs defaultValue="aois" className="flex-1 min-h-0 flex flex-col">
+        <div className="px-4 pt-3 shrink-0">
+          <TabsList className="grid w-full grid-cols-4 h-9">
+            <TabsTrigger value="aois" className="text-[11px] px-1 tabular-nums">
+              AOIs ({aois.length})
+            </TabsTrigger>
+            <TabsTrigger value="fixations" className="text-[11px] px-1 tabular-nums">
+              Gaze ({analysis.fixations.length})
+            </TabsTrigger>
+            <TabsTrigger value="diagnostics" className="text-[11px] px-1">
+              Stats
+            </TabsTrigger>
+            <TabsTrigger value="history" className="text-[11px] px-1 tabular-nums">
+              Saved ({savedSnapshots.length})
+            </TabsTrigger>
+          </TabsList>
+        </div>
+
+        <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3">
+          {/* TAB 1: AOIs */}
+          <TabsContent value="aois" className="mt-0 space-y-2">
             {aois.length === 0 ? (
-              <div className="p-4 text-center text-zinc-500 text-xs space-y-1">
-                <Target className="w-5 h-5 mx-auto opacity-40 mb-1" />
-                <p>No Areas of Interest created yet.</p>
-                <p className="text-[10px] text-zinc-600">Use the toolbar box tool to draw an AOI on the canvas.</p>
+              <div className="py-10 text-center space-y-2">
+                <Target className="h-6 w-6 mx-auto text-muted-foreground/40" />
+                <p className="text-xs font-medium text-foreground">No Areas of Interest</p>
+                <p className="text-xs text-muted-foreground max-w-[220px] mx-auto leading-relaxed">
+                  Select the rectangle tool on the canvas and drag over any element to measure its attention share.
+                </p>
               </div>
             ) : (
-              aois.map((aoi, i) => {
+              aois.map((aoi, idx) => {
                 const isSelected = aoi.id === selectedAoiId;
+                const isEditing = editingAoiId === aoi.id;
                 return (
                   <div
                     key={aoi.id}
-                    onClick={() => onSelectAoi(isSelected ? null : aoi.id)}
-                    className={`p-2.5 rounded-lg border transition-all cursor-pointer ${
+                    onClick={() => !isEditing && onSelectAoi(isSelected ? null : aoi.id)}
+                    className={cn(
+                      'rounded-lg border p-3 transition-colors cursor-pointer',
                       isSelected
-                        ? 'bg-white/10 border-[#00E599] shadow-md'
-                        : 'bg-[#08090E] border-white/10 hover:border-white/20'
-                    }`}
+                        ? 'border-primary bg-primary/5'
+                        : 'border-border bg-background hover:bg-accent/40'
+                    )}
                   >
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <div
-                          className="w-2.5 h-2.5 rounded-full flex-shrink-0"
-                          style={{ backgroundColor: aoi.color }}
-                        />
-                        <span className="text-xs font-semibold text-white truncate max-w-[140px]">
-                          {aoi.label}
-                        </span>
-                        {aoi.semanticTag && (
-                          <span className="px-1.5 py-0.2 text-[9px] rounded bg-white/5 border border-white/10 text-zinc-400 font-mono">
-                            {aoi.semanticTag}
-                          </span>
-                        )}
-                      </div>
+                    <div className="flex items-center justify-between gap-2">
+                      {isEditing ? (
+                        <form
+                          onSubmit={(e) => handleCommitRename(e, aoi.id)}
+                          onClick={(e) => e.stopPropagation()}
+                          className="flex items-center gap-1.5 flex-1"
+                        >
+                          <Input
+                            value={editAoiLabel}
+                            onChange={(e) => setEditAoiLabel(e.target.value)}
+                            className="h-8 text-xs"
+                            autoFocus
+                          />
+                          <Button type="submit" size="icon" className="h-8 w-8 shrink-0">
+                            <Check className="h-3.5 w-3.5" />
+                          </Button>
+                        </form>
+                      ) : (
+                        <>
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span
+                              className="h-2.5 w-2.5 rounded-full shrink-0"
+                              style={{ backgroundColor: aoi.color }}
+                            />
+                            <span className="text-xs font-semibold text-foreground truncate">
+                              {aoi.label}
+                            </span>
+                            {aoi.semanticTag && (
+                              <span className="text-[11px] text-muted-foreground shrink-0">
+                                · {aoi.semanticTag}
+                              </span>
+                            )}
+                          </div>
 
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onDeleteAoi(aoi.id);
-                        }}
-                        className="text-zinc-500 hover:text-rose-400 p-1 transition-colors"
-                        title="Delete AOI"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                          <div className="flex items-center gap-0.5 shrink-0">
+                            {onRenameAoi && (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon"
+                                className="h-7 w-7 text-muted-foreground hover:text-foreground"
+                                onClick={(e) => handleStartRename(e, aoi)}
+                                title="Rename AOI"
+                              >
+                                <Edit2 className="h-3 w-3" />
+                              </Button>
+                            )}
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon"
+                              className="h-7 w-7 text-muted-foreground hover:text-destructive"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onDeleteAoi(aoi.id);
+                              }}
+                              title="Delete AOI"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                          </div>
+                        </>
+                      )}
                     </div>
 
-                    <div className="grid grid-cols-3 gap-1.5 mt-2 pt-2 border-t border-white/5 text-[11px] font-mono">
+                    <div className="grid grid-cols-3 gap-2 mt-2.5 pt-2.5 border-t border-border/60 font-mono tabular-nums">
                       <div>
-                        <span className="text-zinc-500 block text-[9px]">ATTENTION</span>
-                        <span className="text-emerald-400 font-bold">{aoi.shareOfAttention}%</span>
+                        <span className="block text-[10px] font-sans text-muted-foreground">Attention</span>
+                        <span className="text-xs font-semibold text-primary">{aoi.shareOfAttention}%</span>
                       </div>
                       <div>
-                        <span className="text-zinc-500 block text-[9px]">LIFT / NOTICED</span>
-                        <span className="text-white font-medium">{aoi.noticeability}x</span>
+                        <span className="block text-[10px] font-sans text-muted-foreground">Lift</span>
+                        <span className="text-xs font-medium text-foreground">{aoi.noticeability}x</span>
                       </div>
                       <div>
-                        <span className="text-zinc-500 block text-[9px]">RANK</span>
-                        <span className="text-zinc-300">
-                          #{i + 1}
-                        </span>
+                        <span className="block text-[10px] font-sans text-muted-foreground">Rank</span>
+                        <span className="text-xs text-muted-foreground">#{idx + 1}</span>
                       </div>
                     </div>
                   </div>
                 );
               })
             )}
-          </div>
-        )}
+          </TabsContent>
 
-        {/* TAB 2: Fixations */}
-        {activeTab === 'fixations' && (
-          <div className="space-y-1.5">
-            {analysis.fixations.map((f) => (
-              <div
-                key={f.order}
-                className="flex items-center justify-between p-2 rounded bg-[#08090E] border border-white/5 text-xs font-mono"
-              >
-                <div className="flex items-center gap-2">
-                  <span className="w-5 h-5 rounded-full bg-[#00E599]/20 text-[#00E599] flex items-center justify-center font-bold text-[11px]">
-                    {f.order}
-                  </span>
-                  <span className="text-zinc-300">
-                    ({f.x}, {f.y})
-                  </span>
-                </div>
-                <div className="flex items-center gap-3 text-[11px]">
-                  <span className="text-zinc-400">Fixation #{f.order}</span>
-                  <span className="text-emerald-400 font-semibold">{f.confidence || 'predicted'}</span>
+          {/* TAB 2: Predicted Gaze Fixations */}
+          <TabsContent value="fixations" className="mt-0">
+            {analysis.fixations.length === 0 ? (
+              <div className="py-10 text-center text-xs text-muted-foreground">
+                No dominant fixations detected on this canvas.
+              </div>
+            ) : (
+              <div className="divide-y divide-border/70 border border-border rounded-lg overflow-hidden bg-background">
+                {analysis.fixations.map((f) => (
+                  <div
+                    key={f.order}
+                    className="flex items-center justify-between px-3 py-2.5 text-xs font-mono tabular-nums"
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-primary/15 text-primary text-[11px] font-semibold">
+                        {f.order}
+                      </span>
+                      <span className="text-foreground">
+                        ({f.x}, {f.y})
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 font-sans text-[11px]">
+                      <span className="text-muted-foreground capitalize">
+                        {f.confidence || 'predicted'}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </TabsContent>
+
+          {/* TAB 3: Statistical Quantiles & Architecture */}
+          <TabsContent value="diagnostics" className="mt-0 space-y-4">
+            {analysis.quantiles && (
+              <div className="space-y-2">
+                <h3 className="text-xs font-medium text-foreground">Saliency Distribution</h3>
+                <div className="grid grid-cols-3 gap-2 font-mono tabular-nums">
+                  {[
+                    { label: 'p50', val: analysis.quantiles.p50 },
+                    { label: 'p75', val: analysis.quantiles.p75 },
+                    { label: 'p90', val: analysis.quantiles.p90 },
+                    { label: 'p95', val: analysis.quantiles.p95 },
+                    { label: 'p99', val: analysis.quantiles.p99 },
+                    { label: 'Max', val: analysis.quantiles.max, accent: true },
+                  ].map((q) => (
+                    <div
+                      key={q.label}
+                      className="rounded-md border border-border bg-background px-2.5 py-2"
+                    >
+                      <span className="block text-[10px] font-sans text-muted-foreground">{q.label}</span>
+                      <span
+                        className={cn(
+                          'text-xs font-semibold',
+                          q.accent ? 'text-primary' : 'text-foreground'
+                        )}
+                      >
+                        {q.val}
+                      </span>
+                    </div>
+                  ))}
                 </div>
               </div>
-            ))}
-          </div>
-        )}
+            )}
 
-        {/* TAB 3: Empirical Quantiles */}
-        {activeTab === 'diagnostics' && (
-          <div className="space-y-3 text-xs">
-            <div className="bg-[#08090E] p-3 rounded-lg border border-white/10 space-y-2">
-              <span className="text-[11px] font-mono text-zinc-400 uppercase tracking-wider block">
-                Empirical Saliency Distribution
-              </span>
-              {analysis.quantiles && (
-                <div className="grid grid-cols-2 gap-2 text-xs font-mono">
-                  <div className="p-2 bg-white/5 rounded border border-white/5">
-                    <span className="text-zinc-500 text-[10px] block">p50 (Median)</span>
-                    <span className="text-white font-bold">{analysis.quantiles.p50}</span>
-                  </div>
-                  <div className="p-2 bg-white/5 rounded border border-white/5">
-                    <span className="text-zinc-500 text-[10px] block">p75</span>
-                    <span className="text-white font-bold">{analysis.quantiles.p75}</span>
-                  </div>
-                  <div className="p-2 bg-white/5 rounded border border-white/5">
-                    <span className="text-zinc-500 text-[10px] block">p90</span>
-                    <span className="text-white font-bold">{analysis.quantiles.p90}</span>
-                  </div>
-                  <div className="p-2 bg-white/5 rounded border border-white/5">
-                    <span className="text-zinc-500 text-[10px] block">p95</span>
-                    <span className="text-white font-bold">{analysis.quantiles.p95}</span>
-                  </div>
-                  <div className="p-2 bg-white/5 rounded border border-white/5">
-                    <span className="text-zinc-500 text-[10px] block">p99</span>
-                    <span className="text-white font-bold">{analysis.quantiles.p99}</span>
-                  </div>
-                  <div className="p-2 bg-white/5 rounded border border-white/5">
-                    <span className="text-zinc-500 text-[10px] block">Max Density</span>
-                    <span className="text-emerald-400 font-bold">{analysis.quantiles.max}</span>
-                  </div>
+            <Separator />
+
+            <div className="space-y-2">
+              <h3 className="text-xs font-medium text-foreground">Active Pipeline</h3>
+              <dl className="divide-y divide-border/60 rounded-lg border border-border bg-background text-xs">
+                <div className="flex items-center justify-between px-3 py-2">
+                  <dt className="text-muted-foreground">Model Tier</dt>
+                  <dd className="font-mono font-medium text-foreground capitalize">
+                    {analysis.modelTier ?? 'high'}
+                  </dd>
                 </div>
+                <div className="flex items-center justify-between px-3 py-2">
+                  <dt className="text-muted-foreground">Reading Prior</dt>
+                  <dd className="font-mono text-foreground">
+                    {analysis.scriptDirection === 'rtl' ? 'RTL (Top-Right)' : 'LTR (Top-Left)'}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between px-3 py-2">
+                  <dt className="text-muted-foreground">Viewing Window</dt>
+                  <dd className="font-mono tabular-nums text-foreground">
+                    {analysis.viewingDuration === '60s' || analysis.viewingDuration === '1m'
+                      ? '60s'
+                      : analysis.viewingDuration ?? '3s'}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between px-3 py-2">
+                  <dt className="text-muted-foreground">Working Grid</dt>
+                  <dd className="font-mono tabular-nums text-foreground">
+                    {analysis.hardwareProfile?.workResolution ??
+                      `${analysis.image?.workW ?? 640}×${analysis.image?.workH ?? 480}`}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between px-3 py-2">
+                  <dt className="text-muted-foreground">Execution</dt>
+                  <dd className="font-mono text-foreground">
+                    {analysis.hardwareProfile?.provider ??
+                      (analysis.modelTier === 'low' ? 'CPU Scalar Math' : 'SIMD / WebGPU')}
+                  </dd>
+                </div>
+              </dl>
+
+              {analysis.modelTier !== 'low' && analysis.modelTier !== 'hand_crafted' && (
+                <Button variant="outline" size="sm" className="w-full h-9 gap-2 text-xs" asChild>
+                  <a href={`/models/attentix_${bundleName}.attentix`} download>
+                    <Download className="h-3.5 w-3.5" />
+                    <span>Download .attentix Model Bundle</span>
+                  </a>
+                </Button>
               )}
             </div>
+          </TabsContent>
 
-            {/* Model Architecture & Conditioning Telemetry */}
-            <div className="bg-[#08090E] p-3 rounded-lg border border-white/10 space-y-2 text-xs">
-              <span className="text-[11px] font-mono text-zinc-400 uppercase tracking-wider block">
-                Model Architecture & Telemetry
-              </span>
-              <div className="space-y-1.5 font-mono text-[11px]">
-                <div className="flex items-center justify-between p-1.5 bg-white/5 rounded border border-white/5">
-                  <span className="text-zinc-400">Quality Tier</span>
-                  <span className="text-[#00E599] font-bold uppercase">
-                    {analysis.modelTier ?? 'high'}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between p-1.5 bg-white/5 rounded border border-white/5">
-                  <span className="text-zinc-400">Calibration Benchmark</span>
-                  <span className="text-zinc-200">
-                    {analysis.modelTier === 'ultra'
-                      ? '97.8% AUC (Peak Precision)'
-                      : analysis.modelTier === 'max' || analysis.modelTier === 'deep_ensemble'
-                      ? '96.5% AUC (Deep Ensemble)'
-                      : analysis.modelTier === 'high' || analysis.modelTier === 'hybrid'
-                      ? '95.2% AUC (ASPP Standard)'
-                      : analysis.modelTier === 'medium'
-                      ? '90.8% AUC (Standard Neural ONNX)'
-                      : analysis.modelTier === 'fast' || analysis.modelTier === 'fast_browser'
-                      ? '84.2% AUC (Distilled ONNX)'
-                      : 'Closed-Form Math (Deterministic)'}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between p-1.5 bg-white/5 rounded border border-white/5">
-                  <span className="text-zinc-400">Reading Prior (u_d)</span>
-                  <span className="text-white font-medium">
-                    {analysis.scriptDirection === 'rtl' ? 'RTL (Top-Right)' : 'LTR (Top-Left)'}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between p-1.5 bg-white/5 rounded border border-white/5">
-                  <span className="text-zinc-400">Duration γ(d)</span>
-                  <span className="text-white font-medium">
-                    {analysis.viewingDuration === '60s' || analysis.viewingDuration === '1m'
-                      ? '60s (1 Min Analysis)'
-                      : `${analysis.viewingDuration ?? '3s'}`}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between p-1.5 bg-white/5 rounded border border-white/5">
-                  <span className="text-zinc-400">Neural Channel (L)</span>
-                  <span
-                    className={`font-semibold ${
-                      analysis.modelTier === 'low' || analysis.modelTier === 'hand_crafted'
-                        ? 'text-amber-400'
-                        : 'text-emerald-400'
-                    }`}
-                  >
-                    {analysis.modelTier === 'low' || analysis.modelTier === 'hand_crafted'
-                      ? 'PURE MATH (Zero GPU • w_L = 0)'
-                      : analysis.modelTier === 'ultra'
-                      ? 'PEAK ENSEMBLE (w_L = 0.58)'
-                      : analysis.modelTier === 'max' || analysis.modelTier === 'deep_ensemble'
-                      ? 'DEEP ENSEMBLE (w_L = 0.50)'
-                      : analysis.modelTier === 'high' || analysis.modelTier === 'hybrid'
-                      ? 'HYBRID ONNX (w_L = 0.42)'
-                      : analysis.modelTier === 'medium'
-                      ? 'STANDARD ONNX (w_L = 0.35)'
-                      : 'DISTILLED ONNX (w_L = 0.28)'}
-                  </span>
-                </div>
-                {/* Hardware Push & Compute Budget Telemetry */}
-                <div className="p-2 bg-[#00E599]/5 rounded border border-[#00E599]/20 space-y-1 text-[10px]">
-                  <div className="flex items-center justify-between font-semibold text-[#00E599]">
-                    <span>Hardware Scaling & Budget</span>
-                    <span>{analysis.hardwareProfile?.passes ? `${analysis.hardwareProfile.passes} Forward Passes` : 'Zero Neural Overhead'}</span>
-                  </div>
-                  <div className="flex items-center justify-between text-zinc-300">
-                    <span className="text-zinc-400">Hardware Execution</span>
-                    <span>{analysis.hardwareProfile?.provider ?? (analysis.modelTier === 'low' ? 'CPU Scalar Math' : 'SIMD / WebGPU')}</span>
-                  </div>
-                  <div className="flex items-center justify-between text-zinc-300">
-                    <span className="text-zinc-400">Concurrency / Threads</span>
-                    <span className="font-mono text-emerald-400">
-                      {analysis.hardwareProfile?.threads ? `${analysis.hardwareProfile.threads} Active Threads (SIMD)` : '1 Core (Single-Thread)'}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between text-zinc-300">
-                    <span className="text-zinc-400">Resolution Grid</span>
-                    <span>{analysis.hardwareProfile?.workResolution ?? `${analysis.image?.workW ?? 640}×${analysis.image?.workH ?? 480}`}</span>
-                  </div>
-                  {analysis.hardwareProfile?.latencyMs !== undefined && (
-                    <div className="flex items-center justify-between text-zinc-300">
-                      <span className="text-zinc-400">Hardware Inference Latency</span>
-                      <span className="font-mono text-sky-400">{analysis.hardwareProfile.latencyMs} ms</span>
-                    </div>
-                  )}
-                </div>
-                {analysis.modelTier !== 'low' && analysis.modelTier !== 'hand_crafted' && (
-                  <div className="flex items-center justify-between p-1.5 bg-[#00E599]/5 rounded border border-[#00E599]/20 text-[10px]">
-                    <span className="text-zinc-400">Universal Bundle</span>
-                    <a
-                      href={`/models/attentix_${analysis.modelTier === 'deep_ensemble' ? 'max' : analysis.modelTier === 'fast_browser' ? 'fast' : analysis.modelTier === 'hybrid' ? 'high' : analysis.modelTier ?? 'high'}.attentix`}
-                      download
-                      className="text-[#00E599] hover:underline flex items-center gap-1 font-semibold"
-                    >
-                      <span>Download .attentix</span>
-                    </a>
-                  </div>
-                )}
-              </div>
-            </div>
+          {/* TAB 4: Saved Analysis History */}
+          <TabsContent value="history" className="mt-0 space-y-3">
+            {onSaveSnapshot && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="w-full h-9 gap-1.5 text-xs"
+                onClick={() => {
+                  onSaveSnapshot();
+                  toast.success('Current analysis saved to history');
+                }}
+              >
+                <Bookmark className="h-3.5 w-3.5" />
+                <span>Save Current Snapshot</span>
+              </Button>
+            )}
 
-            <div className="p-3 bg-[#08090E] rounded-lg border border-white/10 text-zinc-400 space-y-1.5 text-[11px]">
-              <div className="flex items-center gap-1.5 text-zinc-300 font-medium">
-                <TrendingUp className="w-3.5 h-3.5 text-[#00E599]" />
-                Statistical Calibration Notice
-              </div>
-              <p>
-                All quantiles and fixations are computed from real floating-point pixel contrast distributions.
-                No simulated eye-tracker multipliers or fake random constants are used.
-              </p>
-            </div>
-          </div>
-        )}
-
-        {/* TAB 4: Saved AI History & Snapshots */}
-        {activeTab === 'history' && (
-          <div className="space-y-2.5">
             {savedSnapshots.length === 0 ? (
-              <div className="p-4 text-center text-zinc-500 text-xs space-y-1.5">
-                <Bookmark className="w-6 h-6 mx-auto opacity-40 mb-1 text-zinc-400" />
-                <p className="font-medium text-zinc-300">No Saved Analyses Yet</p>
-                <p className="text-[10px] text-zinc-500 leading-relaxed">
-                  When analyzing live websites or designs, click "Analyze Page" or "Repeat Analysis" to save AI telemetry snapshots.
+              <div className="py-8 text-center space-y-1.5">
+                <Bookmark className="h-6 w-6 mx-auto text-muted-foreground/40" />
+                <p className="text-xs font-medium text-foreground">No saved snapshots</p>
+                <p className="text-xs text-muted-foreground max-w-[220px] mx-auto leading-relaxed">
+                  Save snapshots to compare clarity, cognitive load, and fixation shifts across iterations.
                 </p>
               </div>
             ) : (
-              savedSnapshots.map((snap, idx) => (
-                <div
-                  key={snap.id}
-                  className="p-3 rounded-lg bg-[#08090E] border border-white/10 hover:border-white/20 transition-all space-y-2"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-xs font-semibold text-white truncate max-w-[150px]">
-                          {snap.pageTitle || 'Website Analysis'}
-                        </span>
-                        <span className="text-[9px] font-mono px-1.5 py-0.2 rounded bg-white/5 border border-white/10 text-zinc-400">
-                          {snap.viewport || 'desktop'}
-                        </span>
+              <div className="space-y-2.5">
+                {savedSnapshots.map((snap) => (
+                  <div
+                    key={snap.id}
+                    className="rounded-lg border border-border bg-background p-3 space-y-2.5"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-foreground truncate">
+                          {snap.pageTitle || 'Analysis Snapshot'}
+                        </div>
+                        <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                          <span className="capitalize">{snap.viewport || 'desktop'}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono tabular-nums">
+                            {new Date(snap.timestamp).toLocaleTimeString([], {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </span>
+                        </div>
                       </div>
-                      <span className="text-[10px] font-mono text-zinc-500 truncate block mt-0.5">
-                        {snap.url}
-                      </span>
+
+                      <div className="flex items-center gap-0.5 shrink-0">
+                        {onRepeatAnalysis && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            className="h-7 w-7 text-muted-foreground hover:text-foreground"
+                            onClick={() => onRepeatAnalysis(snap.url)}
+                            disabled={isAnalyzing}
+                            title="Re-run analysis"
+                          >
+                            <RotateCw className={cn('h-3.5 w-3.5', isAnalyzing && 'animate-spin')} />
+                          </Button>
+                        )}
+                        {onDeleteSnapshot && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            className="h-7 w-7 text-muted-foreground hover:text-destructive"
+                            onClick={() => onDeleteSnapshot(snap.id)}
+                            title="Delete snapshot"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        )}
+                      </div>
                     </div>
 
-                    <div className="flex items-center gap-1 flex-shrink-0">
-                      {onRepeatAnalysis && (
-                        <button
-                          onClick={() => onRepeatAnalysis(snap.url)}
-                          disabled={isAnalyzing}
-                          className="p-1 rounded bg-white/5 hover:bg-white/15 text-zinc-300 hover:text-[#00E599] transition-colors"
-                          title="Repeat this analysis"
-                        >
-                          <RotateCw className={`w-3.5 h-3.5 ${isAnalyzing ? 'animate-spin text-[#00E599]' : ''}`} />
-                        </button>
-                      )}
-                      {onDeleteSnapshot && (
-                        <button
-                          onClick={() => onDeleteSnapshot(snap.id)}
-                          className="p-1 rounded hover:bg-rose-500/20 text-zinc-500 hover:text-rose-400 transition-colors"
-                          title="Delete snapshot"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
+                    <div className="grid grid-cols-3 gap-2 pt-2 border-t border-border/60 font-mono tabular-nums">
+                      <div>
+                        <span className="block text-[10px] font-sans text-muted-foreground">Clarity</span>
+                        <span className="text-xs font-semibold text-primary">{snap.clarityScore}%</span>
+                      </div>
+                      <div>
+                        <span className="block text-[10px] font-sans text-muted-foreground">Load</span>
+                        <span className="text-xs font-semibold text-foreground">{snap.cognitiveLoadScore}%</span>
+                      </div>
+                      <div>
+                        <span className="block text-[10px] font-sans text-muted-foreground">AOIs</span>
+                        <span className="text-xs text-foreground">{snap.aoiCount}</span>
+                      </div>
                     </div>
-                  </div>
 
-                  {/* Score Pills */}
-                  <div className="grid grid-cols-3 gap-1.5 text-center font-mono text-[10px]">
-                    <div className="p-1.5 rounded bg-white/5 border border-white/5">
-                      <span className="text-zinc-500 block text-[8px]">CLARITY</span>
-                      <span className="text-[#00E599] font-bold">{snap.clarityScore}%</span>
-                    </div>
-                    <div className="p-1.5 rounded bg-white/5 border border-white/5">
-                      <span className="text-zinc-500 block text-[8px]">COG LOAD</span>
-                      <span className="text-rose-400 font-bold">{snap.cognitiveLoadScore}%</span>
-                    </div>
-                    <div className="p-1.5 rounded bg-white/5 border border-white/5">
-                      <span className="text-zinc-500 block text-[8px]">AOIS</span>
-                      <span className="text-zinc-300 font-bold">{snap.aoiCount}</span>
-                    </div>
-                  </div>
+                    {snap.aiInsights && snap.aiInsights.length > 0 && (
+                      <p className="text-[11px] text-muted-foreground leading-relaxed">
+                        {snap.aiInsights[0]}
+                      </p>
+                    )}
 
-                  {/* AI Insights bullets */}
-                  {snap.aiInsights && snap.aiInsights.length > 0 && (
-                    <div className="p-2 rounded bg-white/5 border border-white/5 space-y-1">
-                      <span className="text-[9px] font-mono uppercase text-zinc-400 flex items-center gap-1 font-semibold">
-                        <Sparkles className="w-2.5 h-2.5 text-[#00E599]" />
-                        AI Telemetry Insights
-                      </span>
-                      {snap.aiInsights.slice(0, 2).map((insight, i) => (
-                        <p key={i} className="text-[10px] text-zinc-300 leading-snug">
-                          • {insight}
-                        </p>
-                      ))}
-                    </div>
-                  )}
-
-                  {snap.notes && (
-                    <p className="text-[10px] text-zinc-400 italic bg-white/5 p-1.5 rounded">
-                      "{snap.notes}"
-                    </p>
-                  )}
-
-                  {/* Action footer */}
-                  <div className="flex items-center justify-between pt-1 text-[10px] text-zinc-500 font-mono">
-                    <span>{new Date(snap.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
                     {onRestoreSnapshot && (
-                      <button
-                        onClick={() => onRestoreSnapshot(snap)}
-                        className="text-[#00E599] hover:underline flex items-center gap-0.5 font-medium"
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        className="w-full h-8 text-xs justify-between"
+                        onClick={() => {
+                          onRestoreSnapshot(snap);
+                          toast.success('Restored snapshot view');
+                        }}
                       >
-                        <span>View Heatmap</span>
-                        <ChevronRight className="w-3 h-3" />
-                      </button>
+                        <span>Restore Heatmap</span>
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      </Button>
                     )}
                   </div>
-                </div>
-              ))
+                ))}
+              </div>
             )}
-          </div>
-        )}
-      </div>
+          </TabsContent>
+        </div>
+      </Tabs>
     </aside>
   );
 };
