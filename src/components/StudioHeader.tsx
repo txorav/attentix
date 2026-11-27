@@ -52,6 +52,9 @@ import {
   Sun,
   Moon,
   LayoutGrid,
+  FolderKanban,
+  Sliders,
+  GitCompare,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
@@ -81,6 +84,9 @@ export interface StudioHeaderProps {
   lastSavedTime: number | null;
   theme: 'dark' | 'light';
   onToggleTheme: () => void;
+  activeView: 'projects' | 'studio' | 'compare';
+  onChangeView: (view: 'projects' | 'studio' | 'compare') => void;
+  onOpenMobileSettings?: () => void;
 }
 
 export const MODEL_META: Record<
@@ -240,6 +246,9 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
   lastSavedTime,
   theme,
   onToggleTheme,
+  activeView,
+  onChangeView,
+  onOpenMobileSettings,
 }) => {
   const [urlInput, setUrlInput] = useState('');
   const [viewport, setViewport] = useState<ViewportMode>('desktop');
@@ -279,17 +288,64 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
 
   return (
     <header className="h-[52px] lg:h-14 bg-card border-b border-border px-3 lg:px-4 flex items-center justify-between gap-3 select-none z-30 shrink-0">
-      {/* Zone 1: Brand + Project Switcher Breadcrumb */}
+      {/* Zone 1: Brand + Workspace View Switch + Project Switcher Breadcrumb */}
       <div className="flex items-center gap-2 min-w-0">
-        <span className="text-base font-bold tracking-tight text-foreground whitespace-nowrap shrink-0">
+        <button
+          type="button"
+          onClick={() => onChangeView('studio')}
+          className="text-base font-bold tracking-tight text-foreground whitespace-nowrap shrink-0 hover:opacity-85 transition-opacity"
+        >
           attentix
-        </span>
+        </button>
 
-        <span className="text-muted-foreground/40 text-sm select-none shrink-0" aria-hidden="true">
+        {/* Desktop Projects / Studio / Compare Workspace Toggle */}
+        <div className="hidden lg:inline-flex items-center rounded-md bg-muted p-0.5 border border-border/60 ml-1 shrink-0">
+          <button
+            type="button"
+            onClick={() => onChangeView('projects')}
+            className={cn(
+              'inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors',
+              activeView === 'projects'
+                ? 'bg-background text-foreground shadow-sm'
+                : 'text-muted-foreground hover:text-foreground'
+            )}
+          >
+            <FolderKanban className="h-3.5 w-3.5" />
+            <span>Projects</span>
+            <span className="font-mono text-[10px] opacity-70 tabular-nums">{projects.length}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeView('studio')}
+            className={cn(
+              'rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors',
+              activeView === 'studio'
+                ? 'bg-background text-foreground shadow-sm'
+                : 'text-muted-foreground hover:text-foreground'
+            )}
+          >
+            Studio
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeView('compare')}
+            className={cn(
+              'inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors',
+              activeView === 'compare'
+                ? 'bg-background text-foreground shadow-sm'
+                : 'text-muted-foreground hover:text-foreground'
+            )}
+          >
+            <GitCompare className="h-3.5 w-3.5" />
+            <span>Compare</span>
+          </button>
+        </div>
+
+        <span className="lg:hidden text-muted-foreground/40 text-sm select-none shrink-0" aria-hidden="true">
           /
         </span>
 
-        {/* Project Switcher Popover */}
+        {/* Project Switcher Popover (shown when in Studio or on mobile) */}
         <Popover open={projectOpen} onOpenChange={setProjectOpen}>
           <PopoverTrigger asChild>
             <Button
@@ -409,6 +465,21 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
               })}
             </div>
 
+            <Separator className="my-1" />
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="w-full h-8 justify-between px-2 text-xs text-primary hover:text-primary"
+              onClick={() => {
+                setProjectOpen(false);
+                onChangeView('projects');
+              }}
+            >
+              <span>Manage All Projects</span>
+              <FolderKanban className="h-3.5 w-3.5" />
+            </Button>
+
             {lastSavedTime && (
               <>
                 <Separator className="my-1" />
@@ -427,7 +498,8 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
         </Popover>
       </div>
 
-      {/* Zone 2: Desktop Domain Preset + URL Capture + Benchmarks */}
+      {/* Zone 2: Desktop Domain Preset + URL Capture + Benchmarks (Studio view only) */}
+      {activeView === 'studio' && (
       <div className="hidden xl:flex items-center gap-2 shrink-0">
         <div className="inline-flex items-center rounded-lg bg-muted p-0.5 border border-border/60">
           {DOMAIN_PRESETS.map((dp) => {
@@ -540,10 +612,12 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
+      )}
 
       {/* Zone 3: Model Config, Specs, Theme, Upload, Export */}
       <div className="flex items-center gap-1.5 shrink-0">
-        {/* Model Architecture & Priors Popover (Desktop) */}
+        {/* Model Architecture & Priors Popover (Desktop Studio view) */}
+        {activeView === 'studio' && (
         <Popover open={modelOpen} onOpenChange={setModelOpen}>
           <PopoverTrigger asChild>
             <Button
@@ -571,6 +645,7 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
             />
           </PopoverContent>
         </Popover>
+        )}
 
         {onOpenSpecs && (
           <Tooltip>
@@ -606,6 +681,20 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
           <TooltipContent>{theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}</TooltipContent>
         </Tooltip>
 
+        {onOpenMobileSettings && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            onClick={onOpenMobileSettings}
+            className="lg:hidden h-9 w-9 text-muted-foreground hover:text-foreground"
+            title="Model & Studio settings"
+          >
+            <Sliders className="h-4 w-4" />
+            <span className="sr-only">Model and Studio Settings</span>
+          </Button>
+        )}
+
         <Button
           type="button"
           variant="outline"
@@ -617,15 +706,17 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
           <span className="hidden sm:inline">New Asset</span>
         </Button>
 
-        <Button
-          type="button"
-          size="sm"
-          onClick={onOpenExport}
-          className="h-9 lg:h-8 gap-1.5 px-3 text-xs font-semibold whitespace-nowrap"
-        >
-          <Download className="h-3.5 w-3.5" />
-          <span>Export</span>
-        </Button>
+        {activeView === 'studio' && (
+          <Button
+            type="button"
+            size="sm"
+            onClick={onOpenExport}
+            className="h-9 lg:h-8 gap-1.5 px-3 text-xs font-semibold whitespace-nowrap"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>Export</span>
+          </Button>
+        )}
       </div>
     </header>
   );

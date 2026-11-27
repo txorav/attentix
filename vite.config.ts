@@ -27,7 +27,7 @@ function urlCapturePlugin(): Plugin {
 
 // https://vitejs.dev/config/
 export default defineConfig({
-  base: process.env.VITE_BASE_URL || './',
+  base: process.env.VITE_BASE_URL || '/',
   plugins: [react(), urlCapturePlugin()],
   resolve: {
     alias: {
@@ -39,10 +39,14 @@ export default defineConfig({
   },
   server: {
     port: 3000,
-    host: true,
-    headers: {
-      'Cross-Origin-Opener-Policy': 'same-origin',
-      'Cross-Origin-Embedder-Policy': 'require-corp',
-    },
+    host: '0.0.0.0',
+    strictPort: true,
+    allowedHosts: true,
+    hmr: process.env.DISABLE_HMR !== 'true',
+  },
+  preview: {
+    port: 3000,
+    host: '0.0.0.0',
+    allowedHosts: true,
   },
 });

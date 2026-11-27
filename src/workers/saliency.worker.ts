@@ -1,20 +1,24 @@
 import { runSaliencyAnalysis, SaliencyOptions } from '../engine/saliency-engine';
+import { AnalysisProgressStage } from '../types/studio';
 import * as ort from 'onnxruntime-web';
 
 export interface SaliencyWorkerRequest {
   id: string;
-  type: 'RUN_ANALYSIS';
-  rgba: Uint8ClampedArray;
-  width: number;
-  height: number;
-  options: SaliencyOptions;
+  seq?: number;
+  type: 'RUN_ANALYSIS' | 'CANCEL_ALL';
+  imageHash?: string;
+  rgba?: Uint8ClampedArray;
+  width?: number;
+  height?: number;
+  options?: SaliencyOptions;
 }
 
 export interface SaliencyWorkerResponse {
   id: string;
-  type: 'ANALYSIS_COMPLETE' | 'ANALYSIS_ERROR';
+  type: 'ANALYSIS_COMPLETE' | 'ANALYSIS_ERROR' | 'ANALYSIS_CANCELLED' | 'STAGE_UPDATE';
   result?: any;
   error?: string;
+  progress?: AnalysisProgressStage;
 }
 
 export interface HardwareProfile {
@@ -26,6 +30,9 @@ export interface HardwareProfile {
   workResolution: string;
   description: string;
   latencyMs?: number;
+  neuralActive?: boolean;
+  resolvedModel?: string;
+  cacheHit?: boolean;
 }
 
 export function getTierHardwareProfile(tier: string): HardwareProfile {
@@ -45,8 +52,9 @@ export function getTierHardwareProfile(tier: string): HardwareProfile {
 
   switch (norm) {
     case 'low':
+    case 'hand_crafted':
       return {
-        tierName: 'Low (Math)',
+        tierName: 'Low (Pure Math)',
         threads: 1,
         passes: 0,
         provider: 'Deterministic Vision Math (CPU)',
@@ -59,7 +67,7 @@ export function getTierHardwareProfile(tier: string): HardwareProfile {
         tierName: 'Fast (MobileNetV3)',
         threads: Math.min(2, concurrency),
         passes: 1,
-        provider: 'WASM SIMD (Fast Student)',
+        provider: 'WASM SIMD (1-Pass Student)',
         vramMb: 15,
         workResolution: '512px Grid (1 Global Pass)',
         description: 'Lightweight distilled student model optimized for speed & battery efficiency (~15ms latency).',
@@ -86,10 +94,10 @@ export function getTierHardwareProfile(tier: string): HardwareProfile {
       };
     case 'max':
       return {
-        tierName: 'Max (Server-Class Deep Ensemble)',
+        tierName: 'Max (Deep Ensemble)',
         threads: Math.min(16, concurrency),
         passes: 3,
-        provider: 'WebGPU Compute (3-Pass Multi-Scale Pyramid)',
+        provider: 'WebGPU / WASM SIMD (3-Pass Pyramid)',
         vramMb: 110,
         workResolution: '896px Grid (Deep Contextual Pyramid)',
         description: 'Multi-scale ensemble with 3 progressive forward passes fusing global scene and zoomed affordances.',
@@ -97,22 +105,50 @@ export function getTierHardwareProfile(tier: string): HardwareProfile {
     case 'ultra':
     default:
       return {
-        tierName: 'Ultra (Peak Multi-Pass Ensemble)',
+        tierName: 'Ultra (Peak Quadrant Ensemble)',
         threads: Math.max(4, concurrency),
         passes: 5,
-        provider: 'WebGPU Pipeline (5-Pass Quadrant Ensemble)',
+        provider: 'WebGPU / WASM SIMD (5-Pass Quadrants)',
         vramMb: 160,
         workResolution: '1024px Grid (Full Quadrant Saturation)',
-        description: 'Maximum hardware saturation: 5 parallel neural passes across full frame and 4 high-res overlapping foveal quadrants.',
+        description: 'Maximum spatial saturation: 5 neural passes across full frame and 4 overlapping high-res foveal quadrants.',
       };
   }
 }
 
-// Global per-tier cached ONNX InferenceSession instances
-const onnxSessions = new Map<string, ort.InferenceSession>();
-const onnxSessionPromises = new Map<string, Promise<ort.InferenceSession | null>>();
+// Worker-side LRU cache of uploaded RGBA buffers keyed by imageHash so parameter tweaks
+// (preset / tier / direction / duration) avoid re-copying multi-MB pixel arrays.
+const MAX_CACHED_IMAGES = 4;
+const cachedImages = new Map<string, { rgba: Uint8ClampedArray; width: number; height: number }>();
 
-function getModelPathForTier(tier: string): string {
+function rememberImage(hash: string, rgba: Uint8ClampedArray, width: number, height: number) {
+  if (cachedImages.has(hash)) {
+    cachedImages.delete(hash);
+  }
+  cachedImages.set(hash, { rgba, width, height });
+  if (cachedImages.size > MAX_CACHED_IMAGES) {
+    const oldestKey = cachedImages.keys().next().value;
+    if (oldestKey) cachedImages.delete(oldestKey);
+  }
+}
+
+// Global per-model-path cached ONNX InferenceSession instances & known-missing cache
+interface ResolvedOnnxSession {
+  session: ort.InferenceSession;
+  resolvedModel: string;
+}
+
+const onnxSessions = new Map<string, ResolvedOnnxSession>();
+const onnxSessionPromises = new Map<string, Promise<ResolvedOnnxSession | null>>();
+const unavailableModelPaths = new Set<string>();
+
+function getModelBasePath(): string {
+  return typeof location !== 'undefined' && location.pathname.includes('/attentix')
+    ? '/attentix'
+    : '';
+}
+
+function getCandidateModelPaths(tier: string): string[] {
   const normalized =
     tier === 'deep_ensemble'
       ? 'max'
@@ -121,59 +157,102 @@ function getModelPathForTier(tier: string): string {
       : tier === 'hybrid'
       ? 'high'
       : tier;
-  const base =
-    typeof location !== 'undefined' && location.pathname.includes('/attentix')
-      ? '/attentix'
-      : '';
-  return `${base}/models/attentix_${normalized}.onnx`;
+
+  const base = getModelBasePath();
+  const primary = `${base}/models/attentix_${normalized}.onnx`;
+  const fallback = `${base}/models/attentix_fast.onnx`;
+  return primary === fallback ? [primary] : [primary, fallback];
 }
 
-async function getOrInitOnnxSession(tier: string): Promise<ort.InferenceSession | null> {
-  const modelPath = getModelPathForTier(tier);
-  if (onnxSessions.has(modelPath)) return onnxSessions.get(modelPath)!;
-  if (onnxSessionPromises.has(modelPath)) return onnxSessionPromises.get(modelPath)!;
+async function createSessionForUrl(
+  modelPath: string,
+  threads: number
+): Promise<ort.InferenceSession | null> {
+  if (unavailableModelPaths.has(modelPath)) return null;
 
+  // Quick HEAD/GET check so missing tier-specific ONNX files don't spam ORT protobuf errors
+  try {
+    const res = await fetch(modelPath, { method: 'HEAD' });
+    if (!res.ok) {
+      unavailableModelPaths.add(modelPath);
+      return null;
+    }
+    const ct = res.headers.get('content-type') || '';
+    // Vite SPA dev server returns text/html for missing public files
+    if (ct.includes('text/html')) {
+      unavailableModelPaths.add(modelPath);
+      return null;
+    }
+  } catch {
+    unavailableModelPaths.add(modelPath);
+    return null;
+  }
+
+  if (ort.env.wasm) {
+    const wasmBase =
+      typeof location !== 'undefined' && location.pathname.includes('/attentix')
+        ? '/attentix/'
+        : '/';
+    ort.env.wasm.wasmPaths = wasmBase;
+    ort.env.wasm.numThreads =
+      typeof self !== 'undefined' && self.crossOriginIsolated ? threads : 1;
+    ort.env.wasm.simd = true;
+  }
+
+  try {
+    return await ort.InferenceSession.create(modelPath, {
+      executionProviders: ['webgpu', 'webgl', 'wasm'],
+      graphOptimizationLevel: 'all',
+    });
+  } catch {
+    try {
+      return await ort.InferenceSession.create(modelPath, {
+        executionProviders: ['wasm'],
+        graphOptimizationLevel: 'all',
+      });
+    } catch {
+      unavailableModelPaths.add(modelPath);
+      return null;
+    }
+  }
+}
+
+async function getOrInitOnnxSession(tier: string): Promise<ResolvedOnnxSession | null> {
+  const candidates = getCandidateModelPaths(tier);
   const profile = getTierHardwareProfile(tier);
 
-  const promise = (async () => {
-    try {
-      // Explicitly configure wasm path & thread concurrency dynamically based on hardware profile
-      if (ort.env.wasm) {
-        const wasmBase =
-          typeof location !== 'undefined' && location.pathname.includes('/attentix')
-            ? '/attentix/'
-            : '/';
-        ort.env.wasm.wasmPaths = wasmBase;
-        ort.env.wasm.numThreads = profile.threads;
-        ort.env.wasm.simd = true;
-      }
+  // Reuse an already-loaded session if any candidate is warm
+  for (const path of candidates) {
+    const cached = onnxSessions.get(path);
+    if (cached) return cached;
+  }
 
-      let session: ort.InferenceSession | null = null;
-      try {
-        session = await ort.InferenceSession.create(modelPath, {
-          executionProviders: ['webgpu', 'webgl', 'wasm'],
-          graphOptimizationLevel: 'all',
-        });
-      } catch (gpuErr) {
-        console.info(`WebGPU/WebGL provider unavailable for ${modelPath}, loading via WASM SIMD provider:`, gpuErr);
-        session = await ort.InferenceSession.create(modelPath, {
-          executionProviders: ['wasm'],
-          graphOptimizationLevel: 'all',
-        });
+  const cacheKey = candidates[0];
+  if (onnxSessionPromises.has(cacheKey)) {
+    return onnxSessionPromises.get(cacheKey)!;
+  }
+
+  const promise = (async (): Promise<ResolvedOnnxSession | null> => {
+    try {
+      for (const path of candidates) {
+        const existing = onnxSessions.get(path);
+        if (existing) return existing;
+
+        const session = await createSessionForUrl(path, profile.threads);
+        if (session) {
+          const shortName = path.split('/').pop() || path;
+          const resolved: ResolvedOnnxSession = { session, resolvedModel: shortName };
+          onnxSessions.set(path, resolved);
+          return resolved;
+        }
       }
-      onnxSessions.set(modelPath, session);
-      return session;
-    } catch (err) {
-      console.warn(`Could not initialize client-side ONNX session for ${modelPath}, falling back to calibrated procedural semantic engine:`, err);
       return null;
     } finally {
-      if (!onnxSessions.has(modelPath)) {
-        onnxSessionPromises.delete(modelPath);
-      }
+      onnxSessionPromises.delete(cacheKey);
     }
   })();
 
-  onnxSessionPromises.set(modelPath, promise);
+  onnxSessionPromises.set(cacheKey, promise);
   return promise;
 }
 
@@ -187,37 +266,32 @@ function prepareModelInputTensor(
   modelW = 384,
   modelH = 288
 ): ort.Tensor {
-  const floatArr = new Float32Array(3 * modelH * modelW);
+  const planeSize = modelH * modelW;
+  const floatArr = new Float32Array(3 * planeSize);
+  const inv255 = 1 / 255;
 
   const scaleX = width / modelW;
   const scaleY = height / modelH;
 
   for (let y = 0; y < modelH; y++) {
-    const srcY = Math.min(height - 1, Math.floor(y * scaleY));
+    const srcY = Math.min(height - 1, (y * scaleY) | 0);
     const srcRow = srcY * width;
     const dstRow = y * modelW;
 
     for (let x = 0; x < modelW; x++) {
-      const srcX = Math.min(width - 1, Math.floor(x * scaleX));
-      const srcIdx = (srcRow + srcX) * 4;
+      const srcX = Math.min(width - 1, (x * scaleX) | 0);
+      const srcIdx = (srcRow + srcX) << 2;
+      const dstIdx = dstRow + x;
 
-      const r = rgba[srcIdx] / 255.0;
-      const g = rgba[srcIdx + 1] / 255.0;
-      const b = rgba[srcIdx + 2] / 255.0;
-
-      // Planar RGB layout (CHW)
-      floatArr[0 * (modelH * modelW) + dstRow + x] = r;
-      floatArr[1 * (modelH * modelW) + dstRow + x] = g;
-      floatArr[2 * (modelH * modelW) + dstRow + x] = b;
+      floatArr[dstIdx] = rgba[srcIdx] * inv255;
+      floatArr[planeSize + dstIdx] = rgba[srcIdx + 1] * inv255;
+      floatArr[planeSize * 2 + dstIdx] = rgba[srcIdx + 2] * inv255;
     }
   }
 
   return new ort.Tensor('float32', floatArr, [1, 3, modelH, modelW]);
 }
 
-/**
- * Extracts a rectangular crop from an RGBA buffer
- */
 function extractCropRgba(
   srcRgba: Uint8ClampedArray,
   srcW: number,
@@ -228,26 +302,18 @@ function extractCropRgba(
   cropH: number
 ): Uint8ClampedArray {
   const dst = new Uint8ClampedArray(cropW * cropH * 4);
+  const safeX = Math.max(0, Math.min(srcW - 1, cropX));
+  const copyCols = Math.min(cropW, srcW - safeX);
+
   for (let dy = 0; dy < cropH; dy++) {
     const sy = Math.min(srcH - 1, Math.max(0, cropY + dy));
-    const srcRow = sy * srcW;
-    const dstRow = dy * cropW;
-    for (let dx = 0; dx < cropW; dx++) {
-      const sx = Math.min(srcW - 1, Math.max(0, cropX + dx));
-      const sIdx = (srcRow + sx) * 4;
-      const dIdx = (dstRow + dx) * 4;
-      dst[dIdx] = srcRgba[sIdx];
-      dst[dIdx + 1] = srcRgba[sIdx + 1];
-      dst[dIdx + 2] = srcRgba[sIdx + 2];
-      dst[dIdx + 3] = srcRgba[sIdx + 3];
-    }
+    const srcStart = (sy * srcW + safeX) * 4;
+    const dstStart = dy * cropW * 4;
+    dst.set(srcRgba.subarray(srcStart, srcStart + copyCols * 4), dstStart);
   }
   return dst;
 }
 
-/**
- * Bilinear resamples a Float32Array
- */
 function resampleFloatMap(
   src: Float32Array,
   srcW: number,
@@ -262,32 +328,29 @@ function resampleFloatMap(
 
   for (let y = 0; y < dstH; y++) {
     const srcY = y * scaleY;
-    const y0 = Math.floor(srcY);
-    const y1 = Math.min(srcH - 1, y0 + 1);
+    const y0 = srcY | 0;
+    const y1 = y0 + 1 < srcH ? y0 + 1 : srcH - 1;
     const wy = srcY - y0;
+    const invWy = 1 - wy;
+    const row0 = y0 * srcW;
+    const row1 = y1 * srcW;
+    const dstRow = y * dstW;
 
     for (let x = 0; x < dstW; x++) {
       const srcX = x * scaleX;
-      const x0 = Math.floor(srcX);
-      const x1 = Math.min(srcW - 1, x0 + 1);
+      const x0 = srcX | 0;
+      const x1 = x0 + 1 < srcW ? x0 + 1 : srcW - 1;
       const wx = srcX - x0;
+      const invWx = 1 - wx;
 
-      const v00 = src[y0 * srcW + x0];
-      const v10 = src[y0 * srcW + x1];
-      const v01 = src[y1 * srcW + x0];
-      const v11 = src[y1 * srcW + x1];
-
-      const top = v00 * (1 - wx) + v10 * wx;
-      const bottom = v01 * (1 - wx) + v11 * wx;
-      dst[y * dstW + x] = top * (1 - wy) + bottom * wy;
+      const top = src[row0 + x0] * invWx + src[row0 + x1] * wx;
+      const bottom = src[row1 + x0] * invWx + src[row1 + x1] * wx;
+      dst[dstRow + x] = top * invWy + bottom * wy;
     }
   }
   return dst;
 }
 
-/**
- * Blends a crop prediction into the global map with Gaussian foveal falloff
- */
 function blendCropIntoMap(
   targetMap: Float32Array,
   targetW: number,
@@ -299,35 +362,36 @@ function blendCropIntoMap(
   dstY: number,
   blendWeight: number = 0.45
 ) {
-  // Upscale crop prediction to crop dimension
   const upscaledCrop = resampleFloatMap(cropPred, 384, 288, cropW, cropH);
-  const halfW = cropW / 2;
-  const halfH = cropH / 2;
+  const halfW = cropW / 2 || 1;
+  const halfH = cropH / 2 || 1;
+
+  // Precompute separable 1D Gaussian weights for X
+  const wxArr = new Float32Array(cropW);
+  for (let dx = 0; dx < cropW; dx++) {
+    const nx = (dx - halfW) / halfW;
+    wxArr[dx] = Math.exp(-2.0 * nx * nx) * blendWeight;
+  }
 
   for (let dy = 0; dy < cropH; dy++) {
     const ty = dstY + dy;
     if (ty < 0 || ty >= targetH) continue;
-    const ny = (dy - halfH) / (halfH || 1);
+    const ny = (dy - halfH) / halfH;
     const wy = Math.exp(-2.0 * ny * ny);
+    const targetRow = ty * targetW;
+    const cropRow = dy * cropW;
 
     for (let dx = 0; dx < cropW; dx++) {
       const tx = dstX + dx;
       if (tx < 0 || tx >= targetW) continue;
-      const nx = (dx - halfW) / (halfW || 1);
-      const wx = Math.exp(-2.0 * nx * nx);
-
-      const fovealWeight = blendWeight * wx * wy;
-      const targetIdx = ty * targetW + tx;
-      const cropVal = upscaledCrop[dy * cropW + dx];
-
-      targetMap[targetIdx] = (1.0 - fovealWeight) * targetMap[targetIdx] + fovealWeight * cropVal;
+      const fovealWeight = wxArr[dx] * wy;
+      const targetIdx = targetRow + tx;
+      targetMap[targetIdx] =
+        (1.0 - fovealWeight) * targetMap[targetIdx] + fovealWeight * upscaledCrop[cropRow + dx];
     }
   }
 }
 
-/**
- * Evaluates a single ONNX forward pass
- */
 async function evaluateSingleTensorPass(
   session: ort.InferenceSession,
   cropRgba: Uint8ClampedArray,
@@ -340,19 +404,30 @@ async function evaluateSingleTensorPass(
   const inputTensor = prepareModelInputTensor(cropRgba, cropW, cropH, 384, 288);
   const output = await session.run({ [inputName]: inputTensor });
   const rawPred = output[outputName];
-  return rawPred?.data ? new Float32Array(rawPred.data as Float32Array) : new Float32Array(384 * 288);
+  return rawPred?.data
+    ? new Float32Array(rawPred.data as Float32Array)
+    : new Float32Array(384 * 288);
 }
 
-/**
- * Evaluates tier-specific ONNX neural inference passes, pushing hardware progressively further
- */
+let latestAcceptedSeq = 0;
+
+function postProgress(id: string, stage: string, progress: number, detail?: string) {
+  (self as unknown as Worker).postMessage({
+    id,
+    type: 'STAGE_UPDATE',
+    progress: { stage, progress, detail },
+  } satisfies SaliencyWorkerResponse);
+}
+
 async function runTierOnnxInference(
   session: ort.InferenceSession,
   rgba: Uint8ClampedArray,
   width: number,
   height: number,
-  tier: string
-): Promise<Float32Array> {
+  tier: string,
+  reqId: string,
+  reqSeq: number
+): Promise<Float32Array | null> {
   const norm =
     tier === 'deep_ensemble'
       ? 'max'
@@ -362,17 +437,20 @@ async function runTierOnnxInference(
       ? 'high'
       : tier;
 
-  // Pass 1: Global macro context pass
-  const globalPass = await evaluateSingleTensorPass(session, rgba, width, height);
-  const fullMap = resampleFloatMap(globalPass, 384, 288, width, height);
+  const totalPasses =
+    norm === 'fast' || norm === 'medium' ? 1 : norm === 'high' ? 2 : norm === 'max' ? 3 : 5;
 
+  postProgress(reqId, `Neural pass 1/${totalPasses}`, 20, 'Global scene context');
+  const globalPass = await evaluateSingleTensorPass(session, rgba, width, height);
+  if (reqSeq < latestAcceptedSeq) return null;
+
+  const fullMap = resampleFloatMap(globalPass, 384, 288, width, height);
   if (norm === 'fast' || norm === 'medium') {
-    // 1-Pass execution for rapid / balanced throughput
     return fullMap;
   }
 
   if (norm === 'high') {
-    // 2-Pass Execution: Global scene + high-resolution foveal hotspot crop
+    postProgress(reqId, 'Neural pass 2/2', 45, 'Foveal hotspot refinement');
     let maxVal = -1;
     let maxIdx = 0;
     const stride = Math.max(1, Math.floor(fullMap.length / 5000));
@@ -385,7 +463,6 @@ async function runTierOnnxInference(
 
     const peakX = maxIdx % width;
     const peakY = Math.floor(maxIdx / width);
-
     const cropW = Math.max(64, Math.round(width * 0.55));
     const cropH = Math.max(48, Math.round(height * 0.55));
     const cropX = Math.max(0, Math.min(width - cropW, Math.round(peakX - cropW / 2)));
@@ -393,23 +470,24 @@ async function runTierOnnxInference(
 
     const cropRgba = extractCropRgba(rgba, width, height, cropX, cropY, cropW, cropH);
     const fovealPass = await evaluateSingleTensorPass(session, cropRgba, cropW, cropH);
+    if (reqSeq < latestAcceptedSeq) return null;
 
     blendCropIntoMap(fullMap, width, height, fovealPass, cropW, cropH, cropX, cropY, 0.45);
     return fullMap;
   }
 
   if (norm === 'max') {
-    // 3-Pass Execution: Multi-Scale Contextual Pyramid
-    // Pass 2: Central 70% zoom crop
-    const zoomW = Math.max(64, Math.round(width * 0.70));
-    const zoomH = Math.max(48, Math.round(height * 0.70));
+    postProgress(reqId, 'Neural pass 2/3', 36, 'Central contextual pyramid');
+    const zoomW = Math.max(64, Math.round(width * 0.7));
+    const zoomH = Math.max(48, Math.round(height * 0.7));
     const zoomX = Math.round((width - zoomW) / 2);
     const zoomY = Math.round((height - zoomH) / 2);
     const zoomRgba = extractCropRgba(rgba, width, height, zoomX, zoomY, zoomW, zoomH);
     const zoomPass = await evaluateSingleTensorPass(session, zoomRgba, zoomW, zoomH);
+    if (reqSeq < latestAcceptedSeq) return null;
     blendCropIntoMap(fullMap, width, height, zoomPass, zoomW, zoomH, zoomX, zoomY, 0.35);
 
-    // Pass 3: Hotspot micro-affordance crop
+    postProgress(reqId, 'Neural pass 3/3', 54, 'Micro-affordance hotspot');
     let maxVal = -1;
     let maxIdx = 0;
     const stride = Math.max(1, Math.floor(fullMap.length / 5000));
@@ -427,29 +505,31 @@ async function runTierOnnxInference(
     const hotY = Math.max(0, Math.min(height - hotH, Math.round(peakY - hotH / 2)));
     const hotRgba = extractCropRgba(rgba, width, height, hotX, hotY, hotW, hotH);
     const hotPass = await evaluateSingleTensorPass(session, hotRgba, hotW, hotH);
+    if (reqSeq < latestAcceptedSeq) return null;
     blendCropIntoMap(fullMap, width, height, hotPass, hotW, hotH, hotX, hotY, 0.45);
 
     return fullMap;
   }
 
-  // Ultra: 5-Pass Execution: Global scene + 4 Overlapping High-Resolution Quadrants
+  // Ultra: 5-pass overlapping quadrant ensemble
   const quadW = Math.max(64, Math.round(width * 0.58));
   const quadH = Math.max(48, Math.round(height * 0.58));
-
   const quadrants = [
-    { x: 0, y: 0 }, // Top-Left
-    { x: Math.max(0, width - quadW), y: 0 }, // Top-Right
-    { x: 0, y: Math.max(0, height - quadH) }, // Bottom-Left
-    { x: Math.max(0, width - quadW), y: Math.max(0, height - quadH) }, // Bottom-Right
+    { x: 0, y: 0, label: 'Top-left quadrant' },
+    { x: Math.max(0, width - quadW), y: 0, label: 'Top-right quadrant' },
+    { x: 0, y: Math.max(0, height - quadH), label: 'Bottom-left quadrant' },
+    { x: Math.max(0, width - quadW), y: Math.max(0, height - quadH), label: 'Bottom-right quadrant' },
   ];
 
-  for (const quad of quadrants) {
+  for (let q = 0; q < quadrants.length; q++) {
+    const quad = quadrants[q];
+    postProgress(reqId, `Neural pass ${q + 2}/5`, 28 + q * 8, quad.label);
     const qRgba = extractCropRgba(rgba, width, height, quad.x, quad.y, quadW, quadH);
     const qPass = await evaluateSingleTensorPass(session, qRgba, quadW, quadH);
-    blendCropIntoMap(fullMap, width, height, qPass, quadW, quadH, quad.x, quad.y, 0.40);
+    if (reqSeq < latestAcceptedSeq) return null;
+    blendCropIntoMap(fullMap, width, height, qPass, quadW, quadH, quad.x, quad.y, 0.4);
   }
 
-  // Normalize final blended distribution into [0, 1]
   let min = Infinity;
   let max = -Infinity;
   for (let i = 0; i < fullMap.length; i++) {
@@ -469,54 +549,124 @@ async function runTierOnnxInference(
 if (typeof self !== 'undefined' && typeof (self as any).window === 'undefined') {
   (self as unknown as Worker).onmessage = async (e: MessageEvent<SaliencyWorkerRequest>) => {
     const data = e.data;
-    if (data && data.type === 'RUN_ANALYSIS') {
+    if (!data) return;
+
+    if (data.type === 'CANCEL_ALL') {
+      latestAcceptedSeq = Math.max(latestAcceptedSeq, (data.seq ?? latestAcceptedSeq) + 1);
+      return;
+    }
+
+    if (data.type === 'RUN_ANALYSIS') {
+      const reqSeq = data.seq ?? ++latestAcceptedSeq;
+      if (reqSeq > latestAcceptedSeq) {
+        latestAcceptedSeq = reqSeq;
+      }
+
       try {
-        const tier = data.options?.modelTier || 'high';
+        // Resolve pixel buffer (either newly transferred or recalled from worker LRU cache)
+        let rgba = data.rgba;
+        let width = data.width ?? 0;
+        let height = data.height ?? 0;
+
+        if (rgba && data.imageHash) {
+          rememberImage(data.imageHash, rgba, width, height);
+        } else if (!rgba && data.imageHash) {
+          const cached = cachedImages.get(data.imageHash);
+          if (cached) {
+            rgba = cached.rgba;
+            width = cached.width;
+            height = cached.height;
+          }
+        }
+
+        if (!rgba || width <= 0 || height <= 0) {
+          throw new Error('Missing image buffer in saliency worker');
+        }
+
+        const options = data.options || {};
+        const tier = options.modelTier || 'high';
         const isLowMath = tier === 'low' || tier === 'hand_crafted';
         const profile = getTierHardwareProfile(tier);
+
+        postProgress(data.id, 'Preparing visual tensor', 8, `${width}×${height}`);
 
         let externalLearnedMap: Float32Array | undefined = undefined;
         const inferenceStart = performance.now();
 
         if (!isLowMath) {
           try {
-            const session = await getOrInitOnnxSession(tier);
-            if (session) {
-              externalLearnedMap = await runTierOnnxInference(
-                session,
-                data.rgba,
-                data.width,
-                data.height,
-                tier
+            const resolved = await getOrInitOnnxSession(tier);
+            if (reqSeq < latestAcceptedSeq) {
+              (self as unknown as Worker).postMessage({
+                id: data.id,
+                type: 'ANALYSIS_CANCELLED',
+              } satisfies SaliencyWorkerResponse);
+              return;
+            }
+            if (resolved) {
+              const pred = await runTierOnnxInference(
+                resolved.session,
+                rgba,
+                width,
+                height,
+                tier,
+                data.id,
+                reqSeq
               );
+              if (pred === null || reqSeq < latestAcceptedSeq) {
+                (self as unknown as Worker).postMessage({
+                  id: data.id,
+                  type: 'ANALYSIS_CANCELLED',
+                } satisfies SaliencyWorkerResponse);
+                return;
+              }
+              externalLearnedMap = pred;
+              profile.neuralActive = true;
+              profile.resolvedModel = resolved.resolvedModel;
+            } else {
+              profile.neuralActive = false;
+              profile.resolvedModel = 'Vision Science Calibration';
             }
           } catch (onnxErr) {
             console.warn(`ONNX inference error in worker for tier ${tier}:`, onnxErr);
+            profile.neuralActive = false;
           }
+        } else {
+          profile.neuralActive = false;
+          profile.resolvedModel = 'Closed-Form Math';
         }
 
-        const inferenceLatencyMs = Math.round(performance.now() - inferenceStart);
-        profile.latencyMs = inferenceLatencyMs;
+        if (reqSeq < latestAcceptedSeq) {
+          (self as unknown as Worker).postMessage({
+            id: data.id,
+            type: 'ANALYSIS_CANCELLED',
+          } satisfies SaliencyWorkerResponse);
+          return;
+        }
 
-        // Run analysis fusing neural Channel L with empirical stroke guards
+        profile.latencyMs = Math.round(performance.now() - inferenceStart);
+        postProgress(data.id, 'Fusing 11 vision channels', 68, `${profile.workResolution}`);
+
         const mergedOptions: SaliencyOptions = {
-          ...data.options,
-          externalLearnedMap: externalLearnedMap || data.options.externalLearnedMap,
+          ...options,
+          externalLearnedMap: externalLearnedMap || options.externalLearnedMap,
           hardwareProfile: profile,
         };
 
-        const result = runSaliencyAnalysis(data.rgba, data.width, data.height, mergedOptions);
+        const result = runSaliencyAnalysis(rgba, width, height, mergedOptions);
+        postProgress(data.id, 'Finalizing scanpath & AOIs', 96);
+
         (self as unknown as Worker).postMessage({
           id: data.id,
           type: 'ANALYSIS_COMPLETE',
           result,
-        });
+        } satisfies SaliencyWorkerResponse);
       } catch (err: any) {
         (self as unknown as Worker).postMessage({
           id: data.id,
           type: 'ANALYSIS_ERROR',
           error: err?.message || String(err),
-        });
+        } satisfies SaliencyWorkerResponse);
       }
     }
   };

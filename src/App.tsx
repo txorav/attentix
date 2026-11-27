@@ -1,6 +1,7 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import {
   AOIRegion,
+  AnalysisProgressStage,
   ColormapTheme,
   DomainPreset,
   LayerInspectorId,
@@ -13,7 +14,7 @@ import {
   VisualMode,
 } from './types/studio';
 import { executeSaliencyAnalysis } from './engine/saliency-client';
-import { recalculateAllAOIs } from './engine/aoi-calculator';
+import { recalculateAllAOIs, convertAutoDetectedAOIs } from './engine/aoi-calculator';
 import { captureWebsiteUrl } from './services/url-analyzer';
 import { PROCEDURAL_STUDIO_SAMPLES } from './data/procedural-samples';
 import {
@@ -22,6 +23,12 @@ import {
   saveAllProjects,
   persistProject,
   removeProject,
+  bulkDeleteProjects,
+  duplicateProject,
+  toggleStarProject,
+  getStorageUsageInfo,
+  exportProjectsBackup,
+  importProjectsBackup,
   getActiveProjectId,
   setActiveProjectId,
   generateUniqueId,
@@ -37,6 +44,10 @@ import { StudioUploadModal } from './components/StudioUploadModal';
 import { StudioExportModal } from './components/StudioExportModal';
 import { SpecsModal } from './components/SpecsModal';
 import { MobileBottomNav, MobileSheetTab } from './components/MobileBottomNav';
+import { ProjectHubDesktop } from './components/ProjectHubDesktop';
+import { ProjectHubMobile } from './components/ProjectHubMobile';
+import { CompareStudio } from './components/CompareStudio';
+import { hydrateSaliencyMap } from './engine/saliency-diff';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { Toaster } from '@/components/ui/sonner';
 import {
@@ -113,6 +124,11 @@ export function App() {
     } catch {}
   }, [theme]);
 
+  // Top-level Workspace View ('projects' hub vs 'studio' editor vs 'compare' split-screen)
+  const [activeView, setActiveView] = useState<'projects' | 'studio' | 'compare'>('studio');
+  const [compareSeedSlotAId, setCompareSeedSlotAId] = useState<string | null>(null);
+  const [compareSeedSlotBId, setCompareSeedSlotBId] = useState<string | null>(null);
+
   // Projects State
   const [projects, setProjects] = useState<StudioProject[]>([]);
   const [activeProjectId, setActiveId] = useState<string | null>(null);
@@ -135,6 +151,7 @@ export function App() {
   // Analysis State
   const [analysisResult, setAnalysisResult] = useState<SaliencyTensorResult | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [analysisProgress, setAnalysisProgress] = useState<AnalysisProgressStage | null>(null);
   const [isCapturingUrl, setIsCapturingUrl] = useState(false);
   const activeReqIdRef = useRef<number>(0);
 
@@ -161,6 +178,9 @@ export function App() {
   const [isUploadOpen, setIsUploadOpen] = useState(false);
   const [isExportOpen, setIsExportOpen] = useState(false);
   const [isSpecsOpen, setIsSpecsOpen] = useState(false);
+
+  // Storage footprint memo
+  const storageInfo = useMemo(() => getStorageUsageInfo(projects), [projects]);
 
   // Persist active state into active project
   const saveCurrentProjectState = useCallback(
@@ -212,6 +232,34 @@ export function App() {
     ]
   );
 
+  // Persist computed diagnostic metrics onto a specific project ID
+  const persistProjectMetrics = useCallback(
+    (projectId: string | null, result: SaliencyTensorResult, updatedAois: AOIRegion[]) => {
+      if (!projectId) return;
+      setProjects((currentProjects) => {
+        const idx = currentProjects.findIndex((p) => p.id === projectId);
+        if (idx === -1) return currentProjects;
+        const nextList = [...currentProjects];
+        nextList[idx] = {
+          ...nextList[idx],
+          aois: updatedAois,
+          metrics: {
+            clarityScore: result.clarityScore,
+            cognitiveLoadScore: result.cognitiveLoadScore,
+            colorLoadScore: result.colorLoadScore,
+            shapeLoadScore: result.shapeLoadScore,
+            textLoadScore: result.textLoadScore,
+            aoiCount: updatedAois.length,
+            fixationsCount: result.fixations?.length ?? 0,
+          },
+        };
+        saveAllProjects(nextList);
+        return nextList;
+      });
+    },
+    []
+  );
+
   // Run saliency analysis on current image
   const triggerAnalysis = useCallback(
     async (
@@ -220,10 +268,13 @@ export function App() {
       currentAois: AOIRegion[] = [],
       tier: ModelTier = modelTier,
       scriptDir: ScriptDirection = scriptDirection,
-      duration: ViewingDuration = viewingDuration
+      duration: ViewingDuration = viewingDuration,
+      targetProjectId: string | null = activeProjectId,
+      forceRecompute: boolean = false
     ) => {
       const reqId = ++activeReqIdRef.current;
       setIsAnalyzing(true);
+      setAnalysisProgress({ stage: 'Preparing image tensor', progress: 5 });
 
       try {
         const offCanvas = document.createElement('canvas');
@@ -243,39 +294,55 @@ export function App() {
           modelTier: tier,
           scriptDirection: scriptDir,
           viewingDuration: duration,
+          forceRecompute,
+          onProgress: (stage) => {
+            if (reqId === activeReqIdRef.current) {
+              setAnalysisProgress(stage);
+            }
+          },
         });
 
         if (reqId === activeReqIdRef.current) {
           setAnalysisResult(result);
 
+          const updatedAois =
+            currentAois.length > 0
+              ? recalculateAllAOIs(
+                  currentAois,
+                  result.saliencyMap,
+                  result.width,
+                  result.height,
+                  result.fixations
+                )
+              : currentAois;
+
           if (currentAois.length > 0) {
-            const updated = recalculateAllAOIs(
-              currentAois,
-              result.saliencyMap,
-              result.width,
-              result.height,
-              result.fixations
-            );
-            setAois(updated);
+            setAois(updatedAois);
           }
+
+          persistProjectMetrics(targetProjectId, result, updatedAois);
         }
         return result;
-      } catch (err) {
+      } catch (err: any) {
+        if (err?.cancelled) {
+          return null;
+        }
         console.error('Saliency analysis failed:', err);
         toast.error('Analysis failed to compute');
         return null;
       } finally {
         if (reqId === activeReqIdRef.current) {
           setIsAnalyzing(false);
+          setAnalysisProgress(null);
         }
       }
     },
-    [modelTier, scriptDirection, viewingDuration]
+    [modelTier, scriptDirection, viewingDuration, activeProjectId, persistProjectMetrics]
   );
 
   // Activate a specific project
   const activateProject = useCallback(
-    (project: StudioProject) => {
+    (project: StudioProject, switchToStudio: boolean = false) => {
       setActiveId(project.id);
       setActiveProjectId(project.id);
       setActiveAssetTitle(project.name);
@@ -296,6 +363,11 @@ export function App() {
       setActiveWebsiteUrl(project.websiteUrl || '');
       setActiveWebsiteViewport(project.activeWebsiteViewport || 'desktop');
 
+      if (switchToStudio) {
+        setActiveView('studio');
+        setMobileSheet('none');
+      }
+
       if (project.imageDataUrl) {
         const img = new Image();
         img.onload = () => {
@@ -306,7 +378,8 @@ export function App() {
             project.aois || [],
             project.modelTier || 'hybrid',
             project.scriptDirection || 'ltr',
-            project.viewingDuration || '3s'
+            project.viewingDuration || '3s',
+            project.id
           );
         };
         img.src = project.imageDataUrl;
@@ -343,6 +416,7 @@ export function App() {
         width: sample.width,
         height: sample.height,
         domainPreset: sample.domainPreset,
+        sourceType: 'benchmark',
         aois: initialWithMetrics,
         visualMode: 'heatmap',
         colormapTheme: 'turbo',
@@ -381,6 +455,7 @@ export function App() {
         width: sample.width,
         height: sample.height,
         domainPreset: sample.domainPreset,
+        sourceType: 'benchmark',
         aois: initialWithMetrics,
         visualMode: 'heatmap',
         colormapTheme: 'turbo',
@@ -392,7 +467,8 @@ export function App() {
 
       persistProject(newProj);
       setProjects((prev) => [...prev, newProj]);
-      activateProject(newProj);
+      activateProject(newProj, true);
+      toast.success(`Loaded "${sample.name}"`);
     },
     [activateProject]
   );
@@ -401,7 +477,7 @@ export function App() {
     setDomainPreset(preset);
     saveCurrentProjectState({ domainPreset: preset });
     if (imageElement) {
-      triggerAnalysis(imageElement, preset, aois, modelTier, scriptDirection, viewingDuration);
+      triggerAnalysis(imageElement, preset, aois, modelTier, scriptDirection, viewingDuration, activeProjectId);
     }
   };
 
@@ -409,7 +485,7 @@ export function App() {
     setModelTier(tier);
     saveCurrentProjectState({ modelTier: tier });
     if (imageElement) {
-      triggerAnalysis(imageElement, domainPreset, aois, tier, scriptDirection, viewingDuration);
+      triggerAnalysis(imageElement, domainPreset, aois, tier, scriptDirection, viewingDuration, activeProjectId);
     }
   };
 
@@ -417,7 +493,7 @@ export function App() {
     setScriptDirection(dir);
     saveCurrentProjectState({ scriptDirection: dir });
     if (imageElement) {
-      triggerAnalysis(imageElement, domainPreset, aois, modelTier, dir, viewingDuration);
+      triggerAnalysis(imageElement, domainPreset, aois, modelTier, dir, viewingDuration, activeProjectId);
     }
   };
 
@@ -440,7 +516,7 @@ export function App() {
     setScrubberTimeSec(durSec);
     saveCurrentProjectState({ viewingDuration: dur, scrubberTimeSec: durSec });
     if (imageElement) {
-      triggerAnalysis(imageElement, domainPreset, aois, modelTier, scriptDirection, dur);
+      triggerAnalysis(imageElement, domainPreset, aois, modelTier, scriptDirection, dur, activeProjectId);
     }
   };
 
@@ -464,6 +540,7 @@ export function App() {
         width: payload.width,
         height: payload.height,
         domainPreset: 'ui_ux',
+        sourceType: 'url',
         aois: extractedAois,
         visualMode: 'heatmap',
         colormapTheme: 'turbo',
@@ -479,7 +556,7 @@ export function App() {
 
       persistProject(newProj);
       setProjects((prev) => [...prev, newProj]);
-      activateProject(newProj);
+      activateProject(newProj, true);
       setIsWebsiteMode(true);
       setActiveWebsiteUrl(payload.url);
       setActiveWebsiteViewport(viewport);
@@ -497,7 +574,8 @@ export function App() {
         extractedAois,
         modelTier,
         scriptDirection,
-        viewingDuration
+        viewingDuration,
+        newProjId
       );
 
       if (result) {
@@ -534,9 +612,17 @@ export function App() {
   };
 
   const handleRepeatAnalysis = async (targetUrl?: string, targetVp?: ViewportMode) => {
-    // For non-website projects, simply re-run saliency analysis on the active image
     if (!targetUrl && !activeWebsiteUrl && imageElement) {
-      await triggerAnalysis(imageElement, domainPreset, aois, modelTier, scriptDirection, viewingDuration);
+      await triggerAnalysis(
+        imageElement,
+        domainPreset,
+        aois,
+        modelTier,
+        scriptDirection,
+        viewingDuration,
+        activeProjectId,
+        true
+      );
       toast.success('Recomputed visual attention map');
       return;
     }
@@ -561,7 +647,9 @@ export function App() {
         extractedAois,
         modelTier,
         scriptDirection,
-        viewingDuration
+        viewingDuration,
+        activeProjectId,
+        true
       );
 
       if (result && activeProjectId) {
@@ -624,6 +712,10 @@ export function App() {
       aois,
       aiInsights: insights,
       notes,
+      domainPreset,
+      modelTier,
+      scriptDirection,
+      viewingDuration,
     };
 
     const updated = addAnalysisSnapshotToProject(activeProjectId, snapshot);
@@ -631,17 +723,54 @@ export function App() {
   };
 
   const handleRestoreSnapshot = (snapshot: SavedAnalysisSnapshot) => {
-    setAnalysisResult(snapshot.analysisResult);
     setAois(snapshot.aois);
     setActiveWebsiteViewport(snapshot.viewport);
     if (snapshot.url) {
       setActiveWebsiteUrl(snapshot.url);
     }
+
+    const hydratedMap = hydrateSaliencyMap(
+      snapshot.analysisResult?.saliencyMap,
+      (snapshot.analysisResult?.width || 0) * (snapshot.analysisResult?.height || 0)
+    );
+
     if (snapshot.imageDataUrl) {
       const img = new Image();
-      img.onload = () => setImageElement(img);
+      img.onload = () => {
+        setImageElement(img);
+        if (hydratedMap) {
+          setAnalysisResult({ ...snapshot.analysisResult, saliencyMap: hydratedMap });
+        } else {
+          triggerAnalysis(
+            img,
+            snapshot.domainPreset || domainPreset,
+            snapshot.aois || [],
+            snapshot.modelTier || modelTier,
+            snapshot.scriptDirection || scriptDirection,
+            snapshot.viewingDuration || viewingDuration,
+            activeProjectId
+          );
+        }
+      };
       img.src = snapshot.imageDataUrl;
+    } else if (hydratedMap) {
+      setAnalysisResult({ ...snapshot.analysisResult, saliencyMap: hydratedMap });
     }
+  };
+
+  const handleCompareSnapshot = (snapshotId: string) => {
+    setCompareSeedSlotAId(`snap:${snapshotId}`);
+    setCompareSeedSlotBId('live:current');
+    setActiveView('compare');
+    setMobileSheet('none');
+  };
+
+  const handleCompareProjects = (idA: string, idB: string) => {
+    const resolveKey = (id: string) => (id === activeProjectId ? 'live:current' : `proj:${id}`);
+    setCompareSeedSlotAId(resolveKey(idA));
+    setCompareSeedSlotBId(resolveKey(idB));
+    setActiveView('compare');
+    setMobileSheet('none');
   };
 
   const handleDeleteSnapshot = (snapshotId: string) => {
@@ -663,16 +792,18 @@ export function App() {
       sctx.drawImage(img, 0, 0, storeCanvas.width, storeCanvas.height);
     }
     const dataUrl = storeCanvas.toDataURL('image/jpeg', 0.88);
+    const cleanTitle = filename.replace(/\.[^/.]+$/, '') || 'Uploaded Creative';
 
     const newProj: StudioProject = {
       id: generateUniqueId('proj'),
-      name: filename.replace(/\.[^/.]+$/, '') || 'Uploaded Creative',
+      name: cleanTitle,
       createdAt: Date.now(),
       updatedAt: Date.now(),
       imageDataUrl: dataUrl,
       width: img.naturalWidth,
       height: img.naturalHeight,
       domainPreset,
+      sourceType: 'upload',
       aois: [],
       visualMode: 'heatmap',
       colormapTheme: 'turbo',
@@ -684,12 +815,26 @@ export function App() {
 
     persistProject(newProj);
     setProjects((prev) => [...prev, newProj]);
-    activateProject(newProj);
+    activateProject(newProj, true);
+    toast.success(`Added "${cleanTitle}"`);
   };
 
   const handleUpdateAOIs = (updatedAois: AOIRegion[]) => {
     setAois(updatedAois);
     saveCurrentProjectState({ aois: updatedAois });
+  };
+
+  const handleAutoDetectAois = () => {
+    if (!analysisResult) return;
+    const detected = convertAutoDetectedAOIs(analysisResult, 5);
+    if (detected.length === 0) {
+      toast.info('No prominent focal zones detected on this canvas');
+      return;
+    }
+    setAois(detected);
+    setShowAoiOverlay(true);
+    saveCurrentProjectState({ aois: detected });
+    toast.success(`Auto-detected ${detected.length} focal regions`);
   };
 
   const handleRenameAoi = (id: string, newLabel: string) => {
@@ -705,9 +850,9 @@ export function App() {
     saveCurrentProjectState({ aois: updated });
   };
 
-  const handleSelectProject = (id: string) => {
+  const handleSelectProject = (id: string, openInStudio = false) => {
     const target = projects.find((p) => p.id === id);
-    if (target) activateProject(target);
+    if (target) activateProject(target, openInStudio);
   };
 
   const handleRenameProject = (id: string, newName: string) => {
@@ -720,6 +865,21 @@ export function App() {
       setActiveAssetTitle(newName);
     }
     setLastSavedTime(Date.now());
+    toast.success(`Renamed to "${newName}"`);
+  };
+
+  const handleDuplicateProject = (id: string) => {
+    const { projects: updatedList, duplicated } = duplicateProject(id);
+    setProjects(updatedList);
+    setLastSavedTime(Date.now());
+    if (duplicated) {
+      toast.success(`Duplicated "${duplicated.name}"`);
+    }
+  };
+
+  const handleToggleStarProject = (id: string) => {
+    const updatedList = toggleStarProject(id);
+    setProjects(updatedList);
   };
 
   const handleDeleteProject = (id: string) => {
@@ -727,6 +887,40 @@ export function App() {
     setProjects(remaining);
     if (activeProjectId === id && remaining.length > 0) {
       activateProject(remaining[remaining.length - 1]);
+    }
+    toast.success('Project deleted');
+  };
+
+  const handleBulkDeleteProjects = (ids: string[]) => {
+    if (ids.length === 0) return;
+    const remaining = bulkDeleteProjects(ids);
+    setProjects(remaining);
+    if (activeProjectId && ids.includes(activeProjectId) && remaining.length > 0) {
+      activateProject(remaining[remaining.length - 1]);
+    }
+    toast.success(`Deleted ${ids.length} projects`);
+  };
+
+  const handleExportWorkspaceBackup = () => {
+    const payload = exportProjectsBackup(projects);
+    const blob = new Blob([payload], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `attentix-workspace-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    toast.success(`Exported ${projects.length} projects`);
+  };
+
+  const handleImportWorkspaceBackup = (jsonText: string) => {
+    try {
+      const { projects: merged, importedCount } = importProjectsBackup(jsonText);
+      setProjects(merged);
+      setLastSavedTime(Date.now());
+      toast.success(`Imported ${importedCount} ${importedCount === 1 ? 'project' : 'projects'}`);
+    } catch (err: any) {
+      toast.error(err?.message || 'Could not import workspace backup');
     }
   };
 
@@ -802,106 +996,179 @@ export function App() {
           activeAssetTitle={activeAssetTitle}
           projects={projects}
           activeProjectId={activeProjectId}
-          onSelectProject={handleSelectProject}
+          onSelectProject={(id) => handleSelectProject(id, true)}
           onCreateProject={() => setIsUploadOpen(true)}
           onDeleteProject={handleDeleteProject}
           onRenameProject={handleRenameProject}
           lastSavedTime={lastSavedTime}
           theme={theme}
           onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+          activeView={activeView}
+          onChangeView={(view) => {
+            if (view !== 'compare') {
+              setCompareSeedSlotAId(null);
+              setCompareSeedSlotBId(null);
+            }
+            setActiveView(view);
+            setMobileSheet('none');
+          }}
+          onOpenMobileSettings={() => setMobileSheet('studio')}
         />
 
-        {/* 2. Desktop Controls Bar */}
-        <StudioControlsRail {...sharedControlsProps} layout="bar" />
+        {/* 2. Desktop Controls Bar (only visible inside Studio view) */}
+        {activeView === 'studio' && <StudioControlsRail {...sharedControlsProps} layout="bar" />}
 
-        {/* 3. Main Workspace */}
+        {/* 3. Main Workspace (Project Hubs vs Split-Screen Compare vs Studio Editor) */}
         <main className="flex-1 min-h-0 flex overflow-hidden relative pb-14 lg:pb-0">
-          {isWebsiteMode && activeWebsiteUrl ? (
-            <InteractiveWebsiteStudio
-              initialUrl={activeWebsiteUrl}
-              viewport={activeWebsiteViewport}
-              onChangeViewport={(vp) => {
-                setActiveWebsiteViewport(vp);
-                saveCurrentProjectState({ activeWebsiteViewport: vp });
-              }}
-              analysisResult={analysisResult}
-              aois={aois}
-              imageElement={imageElement}
-              visualMode={visualMode}
-              onChangeVisualMode={(m) => {
-                setVisualMode(m);
-                saveCurrentProjectState({ visualMode: m });
-              }}
-              colormapTheme={colormapTheme}
-              heatmapOpacity={heatmapOpacity}
-              onChangeHeatmapOpacity={(o) => {
-                setHeatmapOpacity(o);
-                saveCurrentProjectState({ heatmapOpacity: o });
-              }}
-              isAnalyzing={isAnalyzing || isCapturingUrl}
-              onAnalyzeCurrentPage={async (url, vp) => {
-                await handleRepeatAnalysis(url, vp);
-              }}
-              onRepeatAnalysis={async (url, vp) => {
-                await handleRepeatAnalysis(url, vp);
-              }}
-              onSaveCurrentSnapshot={handleSaveCurrentSnapshot}
-              savedSnapshots={currentProject?.savedAnalyses || []}
-              onRestoreSnapshot={handleRestoreSnapshot}
+          {activeView === 'projects' ? (
+            <>
+              <ProjectHubDesktop
+                projects={projects}
+                activeProjectId={activeProjectId}
+                storageInfo={storageInfo}
+                onOpenProject={(id) => handleSelectProject(id, true)}
+                onCreateNewUpload={() => setIsUploadOpen(true)}
+                onCaptureUrl={handleCaptureUrl}
+                onSelectBenchmark={loadProceduralSample}
+                onRenameProject={handleRenameProject}
+                onDuplicateProject={handleDuplicateProject}
+                onToggleStar={handleToggleStarProject}
+                onDeleteProject={handleDeleteProject}
+                onBulkDeleteProjects={handleBulkDeleteProjects}
+                onExportBackup={handleExportWorkspaceBackup}
+                onImportBackup={handleImportWorkspaceBackup}
+                onCompareProjects={handleCompareProjects}
+              />
+              <ProjectHubMobile
+                projects={projects}
+                activeProjectId={activeProjectId}
+                storageInfo={storageInfo}
+                isCapturingUrl={isCapturingUrl}
+                onOpenProject={(id) => handleSelectProject(id, true)}
+                onQuickUploadFile={handleLoadUserImage}
+                onCaptureUrl={handleCaptureUrl}
+                onSelectBenchmark={loadProceduralSample}
+                onRenameProject={handleRenameProject}
+                onDuplicateProject={handleDuplicateProject}
+                onToggleStar={handleToggleStarProject}
+                onDeleteProject={handleDeleteProject}
+                onExportBackup={handleExportWorkspaceBackup}
+                onImportBackup={handleImportWorkspaceBackup}
+                onCompareProjects={handleCompareProjects}
+              />
+            </>
+          ) : activeView === 'compare' ? (
+            <CompareStudio
+              projects={projects}
+              activeProject={currentProject}
+              liveImageElement={imageElement}
+              liveAnalysis={analysisResult}
+              liveAois={aois}
+              liveTitle={activeAssetTitle}
+              domainPreset={domainPreset}
+              modelTier={modelTier}
+              scriptDirection={scriptDirection}
+              viewingDuration={viewingDuration}
+              initialSlotAId={compareSeedSlotAId}
+              initialSlotBId={compareSeedSlotBId}
+              onSaveCurrentSnapshot={() => handleSaveCurrentSnapshot()}
             />
           ) : (
-            <StudioCanvas
-              imageElement={imageElement}
-              analysisResult={analysisResult}
-              visualMode={visualMode}
-              activeLayer={activeLayer}
-              onChangeActiveLayer={setActiveLayer}
-              colormapTheme={colormapTheme}
-              heatmapOpacity={heatmapOpacity}
-              fogThreshold={fogThreshold}
-              splitPosition={splitPosition}
-              scrubberTimeSec={scrubberTimeSec}
-              aois={aois}
-              onUpdateAOIs={handleUpdateAOIs}
-              selectedAoiId={selectedAoiId}
-              onSelectAoi={setSelectedAoiId}
-              secondaryImageElement={secondaryImageElement}
-              showContours={showContours}
-              showScanpathOverlay={showScanpathOverlay}
-              onToggleScanpathOverlay={setShowScanpathOverlay}
-              showAoiOverlay={showAoiOverlay}
-              onToggleAoiOverlay={setShowAoiOverlay}
-              onChangeVisualMode={(m) => {
-                setVisualMode(m);
-                saveCurrentProjectState({ visualMode: m });
-              }}
-            />
-          )}
+            <>
+              {isWebsiteMode && activeWebsiteUrl ? (
+                <InteractiveWebsiteStudio
+                  initialUrl={activeWebsiteUrl}
+                  viewport={activeWebsiteViewport}
+                  onChangeViewport={(vp) => {
+                    setActiveWebsiteViewport(vp);
+                    saveCurrentProjectState({ activeWebsiteViewport: vp });
+                  }}
+                  analysisResult={analysisResult}
+                  aois={aois}
+                  imageElement={imageElement}
+                  visualMode={visualMode}
+                  onChangeVisualMode={(m) => {
+                    setVisualMode(m);
+                    saveCurrentProjectState({ visualMode: m });
+                  }}
+                  colormapTheme={colormapTheme}
+                  heatmapOpacity={heatmapOpacity}
+                  onChangeHeatmapOpacity={(o) => {
+                    setHeatmapOpacity(o);
+                    saveCurrentProjectState({ heatmapOpacity: o });
+                  }}
+                  isAnalyzing={isAnalyzing || isCapturingUrl}
+                  onAnalyzeCurrentPage={async (url, vp) => {
+                    await handleRepeatAnalysis(url, vp);
+                  }}
+                  onRepeatAnalysis={async (url, vp) => {
+                    await handleRepeatAnalysis(url, vp);
+                  }}
+                  onSaveCurrentSnapshot={handleSaveCurrentSnapshot}
+                  savedSnapshots={currentProject?.savedAnalyses || []}
+                  onRestoreSnapshot={handleRestoreSnapshot}
+                />
+              ) : (
+                <StudioCanvas
+                  imageElement={imageElement}
+                  analysisResult={analysisResult}
+                  visualMode={visualMode}
+                  activeLayer={activeLayer}
+                  onChangeActiveLayer={setActiveLayer}
+                  colormapTheme={colormapTheme}
+                  heatmapOpacity={heatmapOpacity}
+                  fogThreshold={fogThreshold}
+                  splitPosition={splitPosition}
+                  scrubberTimeSec={scrubberTimeSec}
+                  aois={aois}
+                  onUpdateAOIs={handleUpdateAOIs}
+                  selectedAoiId={selectedAoiId}
+                  onSelectAoi={setSelectedAoiId}
+                  secondaryImageElement={secondaryImageElement}
+                  showContours={showContours}
+                  showScanpathOverlay={showScanpathOverlay}
+                  onToggleScanpathOverlay={setShowScanpathOverlay}
+                  showAoiOverlay={showAoiOverlay}
+                  onToggleAoiOverlay={setShowAoiOverlay}
+                  onChangeVisualMode={(m) => {
+                    setVisualMode(m);
+                    saveCurrentProjectState({ visualMode: m });
+                  }}
+                />
+              )}
 
-          {/* Desktop Right Inspector Rail */}
-          <div className="hidden lg:block h-full w-[340px] shrink-0">
-            <StudioMetricsRail
-              analysis={analysisResult}
-              isAnalyzing={isAnalyzing || isCapturingUrl}
-              aois={aois}
-              onSelectAoi={setSelectedAoiId}
-              selectedAoiId={selectedAoiId}
-              onDeleteAoi={handleDeleteAoi}
-              onRenameAoi={handleRenameAoi}
-              savedSnapshots={currentProject?.savedAnalyses || []}
-              onRepeatAnalysis={(url) => handleRepeatAnalysis(url)}
-              onSaveSnapshot={handleSaveCurrentSnapshot}
-              onRestoreSnapshot={handleRestoreSnapshot}
-              onDeleteSnapshot={handleDeleteSnapshot}
-            />
-          </div>
+              {/* Desktop Right Inspector Rail */}
+              <div className="hidden lg:block h-full w-[340px] shrink-0">
+                <StudioMetricsRail
+                  analysis={analysisResult}
+                  isAnalyzing={isAnalyzing || isCapturingUrl}
+                  analysisProgress={analysisProgress}
+                  aois={aois}
+                  onSelectAoi={setSelectedAoiId}
+                  selectedAoiId={selectedAoiId}
+                  onDeleteAoi={handleDeleteAoi}
+                  onRenameAoi={handleRenameAoi}
+                  onAutoDetectAois={handleAutoDetectAois}
+                  savedSnapshots={currentProject?.savedAnalyses || []}
+                  onRepeatAnalysis={(url) => handleRepeatAnalysis(url)}
+                  onSaveSnapshot={handleSaveCurrentSnapshot}
+                  onRestoreSnapshot={handleRestoreSnapshot}
+                  onDeleteSnapshot={handleDeleteSnapshot}
+                  onCompareSnapshot={handleCompareSnapshot}
+                />
+              </div>
+            </>
+          )}
         </main>
 
         {/* 4. Mobile Ergonomic Bottom Navigation Bar */}
         <MobileBottomNav
+          activeView={activeView}
+          onChangeView={setActiveView}
           activeSheet={mobileSheet}
           onSelectSheet={setMobileSheet}
           aoiCount={aois.length}
+          projectCount={projects.length}
         />
 
         {/* 5. Mobile Shadcn Bottom Sheets */}
@@ -927,6 +1194,7 @@ export function App() {
               <StudioMetricsRail
                 analysis={analysisResult}
                 isAnalyzing={isAnalyzing || isCapturingUrl}
+                analysisProgress={analysisProgress}
                 aois={aois}
                 onSelectAoi={(id) => {
                   setSelectedAoiId(id);
@@ -935,6 +1203,10 @@ export function App() {
                 selectedAoiId={selectedAoiId}
                 onDeleteAoi={handleDeleteAoi}
                 onRenameAoi={handleRenameAoi}
+                onAutoDetectAois={() => {
+                  handleAutoDetectAois();
+                  setMobileSheet('none');
+                }}
                 savedSnapshots={currentProject?.savedAnalyses || []}
                 onRepeatAnalysis={(url) => handleRepeatAnalysis(url)}
                 onSaveSnapshot={handleSaveCurrentSnapshot}
@@ -943,6 +1215,7 @@ export function App() {
                   setMobileSheet('none');
                 }}
                 onDeleteSnapshot={handleDeleteSnapshot}
+                onCompareSnapshot={handleCompareSnapshot}
                 embeddedInSheet
               />
             </div>
@@ -952,7 +1225,7 @@ export function App() {
         <Sheet open={mobileSheet === 'studio'} onOpenChange={(o) => !o && setMobileSheet('none')}>
           <SheetContent side="bottom" className="flex flex-col p-0">
             <SheetHeader className="px-5 pt-1 pb-3 border-b border-border shrink-0">
-              <SheetTitle>Studio Settings</SheetTitle>
+              <SheetTitle>Model & Studio Settings</SheetTitle>
               <SheetDescription>Configure domain visual prior, model tier, reading direction, and exports.</SheetDescription>
             </SheetHeader>
             <div className="flex-1 overflow-y-auto px-5 pt-4">

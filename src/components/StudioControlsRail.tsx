@@ -102,6 +102,11 @@ const COLORMAPS: { id: ColormapTheme; label: string; swatch: string }[] = [
     label: 'Viridis',
     swatch: 'linear-gradient(to right, #440154, #31688e, #35b779, #fde725)',
   },
+  {
+    id: 'magma',
+    label: 'Magma',
+    swatch: 'linear-gradient(to right, #000004, #51127c, #b73779, #fb8861, #fcfdbf)',
+  },
 ];
 
 export const StudioControlsRail: React.FC<StudioControlsRailProps> = ({

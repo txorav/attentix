@@ -85,6 +85,10 @@ export interface SavedAnalysisSnapshot {
   aois: AOIRegion[];
   aiInsights: string[];
   notes?: string;
+  domainPreset?: DomainPreset;
+  modelTier?: ModelTier;
+  scriptDirection?: ScriptDirection;
+  viewingDuration?: ViewingDuration;
 }
 
 export interface SaliencyTensorResult {
@@ -151,7 +155,16 @@ export interface SaliencyTensorResult {
     workResolution: string;
     description: string;
     latencyMs?: number;
+    neuralActive?: boolean;
+    resolvedModel?: string;
+    cacheHit?: boolean;
   };
+}
+
+export interface AnalysisProgressStage {
+  stage: string;
+  progress: number;
+  detail?: string;
 }
 
 export type LayerInspectorId =

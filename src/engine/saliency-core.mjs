@@ -3199,7 +3199,13 @@ function downscaleRgbaLinear(src, srcW, srcH, dstW, dstH) {
 // COLORMAP & DISPLAY RENDERING
 // --------------------------------------------------------------------
 
+const COLORMAP_LUT_CACHE = new Map();
+
 export function buildColormapLUT(colormap = 'turbo') {
+  const key = colormap || 'turbo';
+  const cached = COLORMAP_LUT_CACHE.get(key);
+  if (cached) return cached;
+
   const lut = new Uint8Array(256 * 3);
   const stopsMap = {
     inferno: [
@@ -3207,6 +3213,12 @@ export function buildColormapLUT(colormap = 'turbo') {
       [0.33, [132, 32, 107]],
       [0.66, [229, 92, 48]],
       [1.00, [252, 255, 164]],
+    ],
+    magma: [
+      [0.00, [11, 7, 30]],
+      [0.33, [114, 31, 129]],
+      [0.66, [241, 96, 93]],
+      [1.00, [252, 253, 191]],
     ],
     viridis: [
       [0.00, [68, 1, 84]],
@@ -3232,7 +3244,7 @@ export function buildColormapLUT(colormap = 'turbo') {
     ],
   };
 
-  const stops = stopsMap[colormap] || stopsMap.turbo;
+  const stops = stopsMap[key] || stopsMap.turbo;
   for (let i = 0; i < 256; i++) {
     const t = i / 255;
     let s0 = stops[0], s1 = stops[stops.length - 1];
@@ -3249,6 +3261,7 @@ export function buildColormapLUT(colormap = 'turbo') {
     lut[i * 3 + 1] = Math.round(s0[1][1] + (s1[1][1] - s0[1][1]) * localT);
     lut[i * 3 + 2] = Math.round(s0[1][2] + (s1[1][2] - s0[1][2]) * localT);
   }
+  COLORMAP_LUT_CACHE.set(key, lut);
   return lut;
 }
 
@@ -3270,61 +3283,102 @@ export function renderAttentionHeatmapRGBA(baseRgba, saliencyMap, width, height,
     return out;
   }
 
+  const invSpan = 1.0 / Math.max(0.05, 1.0 - threshold);
+
+  // Fast LUT-driven Fog of War pass (zero per-pixel Math.pow)
+  if (mode === 'fog_of_war') {
+    const visLut = new Float32Array(256);
+    for (let k = 0; k < 256; k++) {
+      const norm = k / 255;
+      visLut[k] = Math.min(1.0, 0.10 + 0.90 * Math.pow(norm, 0.75));
+    }
+    for (let i = 0; i < N; i++) {
+      const idx4 = i << 2;
+      const raw = saliencyMap[i];
+      const val = raw <= 0 ? 0 : raw >= 1 ? 1 : raw;
+      const visibility = val <= threshold
+        ? 0.10
+        : visLut[Math.min(255, ((val - threshold) * invSpan * 255) | 0)];
+      out[idx4] = (baseRgba[idx4] * visibility + 0.5) | 0;
+      out[idx4 + 1] = (baseRgba[idx4 + 1] * visibility + 0.5) | 0;
+      out[idx4 + 2] = (baseRgba[idx4 + 2] * visibility + 0.5) | 0;
+      out[idx4 + 3] = 255;
+    }
+    return out;
+  }
+
+  // Precompute 256-entry alpha & premultiplied colormap LUTs (zero per-pixel Math.pow)
   const lut = buildColormapLUT(colormap);
+  const alphaLut = new Float32Array(256);
+  const invAlphaLut = new Float32Array(256);
+  const hrLut = new Float32Array(256);
+  const hgLut = new Float32Array(256);
+  const hbLut = new Float32Array(256);
+  const dimFactor = 1.0 - darkenBase;
+
+  for (let k = 0; k < 256; k++) {
+    const norm = k / 255;
+    const alpha = Math.min(1.0, opacity * Math.pow(norm, 0.65));
+    alphaLut[k] = alpha;
+    invAlphaLut[k] = (1.0 - alpha) * dimFactor;
+    const l3 = k * 3;
+    hrLut[k] = lut[l3] * alpha;
+    hgLut[k] = lut[l3 + 1] * alpha;
+    hbLut[k] = lut[l3 + 2] * alpha;
+  }
+
+  const maxX = width - 1;
+  const maxY = height - 1;
 
   for (let y = 0; y < height; y++) {
+    const rowOff = y * width;
+    const innerY = showContours && y > 0 && y < maxY;
     for (let x = 0; x < width; x++) {
-      const i = y * width + x;
-      const idx4 = i * 4;
-      const r0 = baseRgba[idx4], g0 = baseRgba[idx4 + 1], b0 = baseRgba[idx4 + 2];
-      const val = Math.min(1.0, Math.max(0.0, saliencyMap[i]));
-
-      if (mode === 'fog_of_war') {
-        const visibility = val <= threshold
-          ? 0.10
-          : Math.min(1.0, 0.10 + 0.90 * Math.pow((val - threshold) / Math.max(0.05, 1.0 - threshold), 0.75));
-        out[idx4] = Math.round(r0 * visibility);
-        out[idx4 + 1] = Math.round(g0 * visibility);
-        out[idx4 + 2] = Math.round(b0 * visibility);
-        out[idx4 + 3] = 255;
-        continue;
-      }
-
-      const dimFactor = 1.0 - darkenBase;
-      const br = r0 * dimFactor, bg = g0 * dimFactor, bb = b0 * dimFactor;
+      const i = rowOff + x;
+      const idx4 = i << 2;
+      const r0 = baseRgba[idx4];
+      const g0 = baseRgba[idx4 + 1];
+      const b0 = baseRgba[idx4 + 2];
+      const raw = saliencyMap[i];
+      const val = raw <= 0 ? 0 : raw >= 1 ? 1 : raw;
 
       if (val <= threshold) {
-        out[idx4] = Math.round(br);
-        out[idx4 + 1] = Math.round(bg);
-        out[idx4 + 2] = Math.round(bb);
+        out[idx4] = (r0 * dimFactor + 0.5) | 0;
+        out[idx4 + 1] = (g0 * dimFactor + 0.5) | 0;
+        out[idx4 + 2] = (b0 * dimFactor + 0.5) | 0;
         out[idx4 + 3] = 255;
       } else {
-        const normVal = Math.min(1.0, (val - threshold) / Math.max(0.05, 1.0 - threshold));
-        const lutIdx = Math.min(255, Math.floor(normVal * 255)) * 3;
-        const hr = lut[lutIdx], hg = lut[lutIdx + 1], hb = lut[lutIdx + 2];
-        const alpha = Math.min(1.0, opacity * Math.pow(normVal, 0.65));
+        const k = Math.min(255, ((val - threshold) * invSpan * 255) | 0);
+        const inv = invAlphaLut[k];
+        let finalR = r0 * inv + hrLut[k];
+        let finalG = g0 * inv + hgLut[k];
+        let finalB = b0 * inv + hbLut[k];
 
-        let finalR = br * (1 - alpha) + hr * alpha;
-        let finalG = bg * (1 - alpha) + hg * alpha;
-        let finalB = bb * (1 - alpha) + hb * alpha;
-
-        if (showContours && x > 0 && y > 0 && x < width - 1 && y < height - 1) {
-          const right = saliencyMap[i + 1], down = saliencyMap[i + width];
-          const iso1 = 0.60, iso2 = 0.85;
-          const crossesIso1 = (val < iso1 && (right >= iso1 || down >= iso1)) || (val >= iso1 && (right < iso1 || down < iso1));
-          const crossesIso2 = (val < iso2 && (right >= iso2 || down >= iso2)) || (val >= iso2 && (right < iso2 || down < iso2));
+        if (innerY && x > 0 && x < maxX) {
+          const right = saliencyMap[i + 1];
+          const down = saliencyMap[i + width];
+          const crossesIso2 =
+            (val < 0.85 && (right >= 0.85 || down >= 0.85)) ||
+            (val >= 0.85 && (right < 0.85 || down < 0.85));
           if (crossesIso2) {
-            finalR = 255; finalG = 255; finalB = 255;
-          } else if (crossesIso1) {
-            finalR = Math.min(255, finalR + 50);
-            finalG = Math.min(255, finalG + 50);
-            finalB = Math.min(255, finalB + 50);
+            finalR = 255;
+            finalG = 255;
+            finalB = 255;
+          } else {
+            const crossesIso1 =
+              (val < 0.60 && (right >= 0.60 || down >= 0.60)) ||
+              (val >= 0.60 && (right < 0.60 || down < 0.60));
+            if (crossesIso1) {
+              finalR = finalR + 50 > 255 ? 255 : finalR + 50;
+              finalG = finalG + 50 > 255 ? 255 : finalG + 50;
+              finalB = finalB + 50 > 255 ? 255 : finalB + 50;
+            }
           }
         }
 
-        out[idx4] = Math.round(finalR);
-        out[idx4 + 1] = Math.round(finalG);
-        out[idx4 + 2] = Math.round(finalB);
+        out[idx4] = (finalR + 0.5) | 0;
+        out[idx4 + 1] = (finalG + 0.5) | 0;
+        out[idx4 + 2] = (finalB + 0.5) | 0;
         out[idx4 + 3] = 255;
       }
     }

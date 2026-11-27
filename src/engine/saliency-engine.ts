@@ -340,6 +340,90 @@ export function generateIoRScanpath(
 import { analyzeImageBuffer } from './saliency-core.mjs';
 
 /**
+ * O(N) quantile estimator using a 4096-bin histogram (accurate to ~2.4e-4 on [0,1]),
+ * avoiding expensive O(N log N) Float32Array.sort() on 1M+ pixel saliency maps.
+ * Falls back to exact sort for small buffers (<= 16,384 pixels).
+ */
+export function computeFastQuantiles(map: Float32Array): {
+  p50: number;
+  p75: number;
+  p90: number;
+  p95: number;
+  p98: number;
+  p99: number;
+  max: number;
+} {
+  const n = map.length;
+  if (n === 0) {
+    return { p50: 0, p75: 0, p90: 0, p95: 0, p98: 0, p99: 0, max: 0 };
+  }
+
+  if (n <= 16384) {
+    const sorted = new Float32Array(map).sort();
+    const qAt = (p: number) => sorted[Math.min(n - 1, Math.floor(p * n))];
+    return {
+      p50: Number(qAt(0.5).toFixed(4)),
+      p75: Number(qAt(0.75).toFixed(4)),
+      p90: Number(qAt(0.9).toFixed(4)),
+      p95: Number(qAt(0.95).toFixed(4)),
+      p98: Number(qAt(0.98).toFixed(4)),
+      p99: Number(qAt(0.99).toFixed(4)),
+      max: Number(sorted[n - 1].toFixed(4)),
+    };
+  }
+
+  let minVal = Infinity;
+  let maxVal = -Infinity;
+  for (let i = 0; i < n; i++) {
+    const v = map[i];
+    if (v < minVal) minVal = v;
+    if (v > maxVal) maxVal = v;
+  }
+
+  const range = maxVal - minVal;
+  if (range <= 1e-9) {
+    const v = Number(maxVal.toFixed(4));
+    return { p50: v, p75: v, p90: v, p95: v, p98: v, p99: v, max: v };
+  }
+
+  const BINS = 4096;
+  const hist = new Uint32Array(BINS);
+  const invRange = (BINS - 1) / range;
+
+  for (let i = 0; i < n; i++) {
+    const bin = ((map[i] - minVal) * invRange) | 0;
+    hist[bin < 0 ? 0 : bin >= BINS ? BINS - 1 : bin]++;
+  }
+
+  const targets = [0.5, 0.75, 0.9, 0.95, 0.98, 0.99];
+  const results = new Float64Array(targets.length);
+  let targetIdx = 0;
+  let cum = 0;
+
+  for (let b = 0; b < BINS && targetIdx < targets.length; b++) {
+    cum += hist[b];
+    const frac = cum / n;
+    while (targetIdx < targets.length && frac >= targets[targetIdx]) {
+      results[targetIdx] = minVal + (b / (BINS - 1)) * range;
+      targetIdx++;
+    }
+  }
+  while (targetIdx < targets.length) {
+    results[targetIdx++] = maxVal;
+  }
+
+  return {
+    p50: Number(results[0].toFixed(4)),
+    p75: Number(results[1].toFixed(4)),
+    p90: Number(results[2].toFixed(4)),
+    p95: Number(results[3].toFixed(4)),
+    p98: Number(results[4].toFixed(4)),
+    p99: Number(results[5].toFixed(4)),
+    max: Number(maxVal.toFixed(4)),
+  };
+}
+
+/**
  * Main Deterministic Saliency Engine Pipeline
  */
 export function runSaliencyAnalysis(
@@ -363,19 +447,8 @@ export function runSaliencyAnalysis(
     options
   );
 
-  const sorted = new Float32Array(coreResult.saliencyMap).sort();
-  const qAt = (p: number) => sorted[Math.min(sorted.length - 1, Math.floor(p * sorted.length))];
-
-  const quantiles = {
-    p50: Number(qAt(0.5).toFixed(4)),
-    p75: Number(qAt(0.75).toFixed(4)),
-    p90: Number(qAt(0.9).toFixed(4)),
-    p95: Number(qAt(0.95).toFixed(4)),
-    p99: Number(qAt(0.99).toFixed(4)),
-    max: Number(sorted[sorted.length - 1].toFixed(4)),
-  };
-
-  const computeTimeMs = Math.round(performance.now() - startTime);
+  const quantiles = computeFastQuantiles(coreResult.saliencyMap);
+  const computeTimeMs = Math.max(1, Math.round(performance.now() - startTime));
 
   return {
     ...coreResult,

@@ -1,5 +1,10 @@
 import React, { useState } from 'react';
-import { AOIRegion, SavedAnalysisSnapshot, SaliencyTensorResult } from '@/types/studio';
+import {
+  AOIRegion,
+  AnalysisProgressStage,
+  SavedAnalysisSnapshot,
+  SaliencyTensorResult,
+} from '@/types/studio';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -21,6 +26,8 @@ import {
   Check,
   Download,
   Activity,
+  Sparkles,
+  GitCompare,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { toast } from 'sonner';
@@ -28,33 +35,39 @@ import { toast } from 'sonner';
 interface StudioMetricsRailProps {
   analysis: SaliencyTensorResult | null;
   isAnalyzing?: boolean;
+  analysisProgress?: AnalysisProgressStage | null;
   aois: AOIRegion[];
   onSelectAoi: (id: string | null) => void;
   selectedAoiId: string | null;
   onDeleteAoi: (id: string) => void;
   onRenameAoi?: (id: string, newLabel: string) => void;
+  onAutoDetectAois?: () => void;
   onCloseMobile?: () => void;
   savedSnapshots?: SavedAnalysisSnapshot[];
   onRepeatAnalysis?: (url?: string) => void;
   onSaveSnapshot?: (notes?: string) => void;
   onRestoreSnapshot?: (snapshot: SavedAnalysisSnapshot) => void;
   onDeleteSnapshot?: (id: string) => void;
+  onCompareSnapshot?: (snapshotId: string) => void;
   embeddedInSheet?: boolean;
 }
 
 export const StudioMetricsRail: React.FC<StudioMetricsRailProps> = ({
   analysis,
   isAnalyzing = false,
+  analysisProgress = null,
   aois,
   onSelectAoi,
   selectedAoiId,
   onDeleteAoi,
   onRenameAoi,
+  onAutoDetectAois,
   savedSnapshots = [],
   onRepeatAnalysis,
   onSaveSnapshot,
   onRestoreSnapshot,
   onDeleteSnapshot,
+  onCompareSnapshot,
   embeddedInSheet = false,
 }) => {
   const [editingAoiId, setEditingAoiId] = useState<string | null>(null);
@@ -83,15 +96,26 @@ export const StudioMetricsRail: React.FC<StudioMetricsRailProps> = ({
   if (!analysis) {
     return (
       <aside className={wrapperClass}>
-        <div className="px-4 py-3.5 border-b border-border flex items-center justify-between">
+        <div className="px-4 py-3.5 border-b border-border flex items-center justify-between gap-2">
           <h2 className="text-xs font-semibold text-foreground">Cognitive Diagnostics</h2>
           {isAnalyzing && (
-            <span className="text-xs text-muted-foreground font-mono">Computing...</span>
+            <span className="text-[11px] text-primary font-mono truncate">
+              {analysisProgress?.stage || 'Computing...'}
+            </span>
           )}
         </div>
 
         {isAnalyzing ? (
           <div className="p-4 space-y-5">
+            {analysisProgress && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                  <span className="truncate">{analysisProgress.detail || analysisProgress.stage}</span>
+                  <span className="font-mono tabular-nums">{analysisProgress.progress}%</span>
+                </div>
+                <Progress value={analysisProgress.progress} className="h-1.5" />
+              </div>
+            )}
             <div className="grid grid-cols-2 gap-4">
               <div className="space-y-2">
                 <Skeleton className="h-3.5 w-20" />
@@ -210,6 +234,16 @@ export const StudioMetricsRail: React.FC<StudioMetricsRailProps> = ({
           </div>
         </div>
 
+        {isAnalyzing && analysisProgress && (
+          <div className="space-y-1">
+            <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+              <span className="truncate">{analysisProgress.stage}</span>
+              <span className="font-mono tabular-nums">{analysisProgress.progress}%</span>
+            </div>
+            <Progress value={analysisProgress.progress} className="h-1" />
+          </div>
+        )}
+
         {/* Primary KPI Pair (Clean unboxed hairline layout) */}
         <div className="grid grid-cols-2 gap-4">
           <div className="space-y-1.5">
@@ -307,13 +341,26 @@ export const StudioMetricsRail: React.FC<StudioMetricsRailProps> = ({
 
         <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3">
           {/* TAB 1: AOIs */}
-          <TabsContent value="aois" className="mt-0 space-y-2">
+          <TabsContent value="aois" className="mt-0 space-y-2.5">
+            {onAutoDetectAois && Array.isArray(analysis.aoi) && analysis.aoi.length > 0 && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="w-full h-8 text-xs gap-1.5"
+                onClick={onAutoDetectAois}
+              >
+                <Sparkles className="h-3.5 w-3.5 text-primary" />
+                <span>Auto-Detect Top Focal Regions ({Math.min(5, analysis.aoi.length)})</span>
+              </Button>
+            )}
+
             {aois.length === 0 ? (
-              <div className="py-10 text-center space-y-2">
+              <div className="py-8 text-center space-y-2">
                 <Target className="h-6 w-6 mx-auto text-muted-foreground/40" />
                 <p className="text-xs font-medium text-foreground">No Areas of Interest</p>
                 <p className="text-xs text-muted-foreground max-w-[220px] mx-auto leading-relaxed">
-                  Select the rectangle tool on the canvas and drag over any element to measure its attention share.
+                  Drag on the canvas with the rectangle tool, or auto-detect the highest-salience zones above.
                 </p>
               </div>
             ) : (
@@ -515,11 +562,21 @@ export const StudioMetricsRail: React.FC<StudioMetricsRailProps> = ({
                 </div>
                 <div className="flex items-center justify-between px-3 py-2">
                   <dt className="text-muted-foreground">Execution</dt>
-                  <dd className="font-mono text-foreground">
-                    {analysis.hardwareProfile?.provider ??
-                      (analysis.modelTier === 'low' ? 'CPU Scalar Math' : 'SIMD / WebGPU')}
+                  <dd className="font-mono text-foreground text-right truncate max-w-[180px]">
+                    {analysis.hardwareProfile?.cacheHit
+                      ? 'LRU Cache (<1 ms)'
+                      : analysis.hardwareProfile?.provider ??
+                        (analysis.modelTier === 'low' ? 'CPU Scalar Math' : 'SIMD / WebGPU')}
                   </dd>
                 </div>
+                {analysis.hardwareProfile?.resolvedModel && (
+                  <div className="flex items-center justify-between px-3 py-2">
+                    <dt className="text-muted-foreground">Weights</dt>
+                    <dd className="font-mono text-foreground text-right truncate max-w-[180px]">
+                      {analysis.hardwareProfile.resolvedModel}
+                    </dd>
+                  </div>
+                )}
               </dl>
 
               {analysis.modelTier !== 'low' && analysis.modelTier !== 'hand_crafted' && (
@@ -633,20 +690,36 @@ export const StudioMetricsRail: React.FC<StudioMetricsRailProps> = ({
                       </p>
                     )}
 
-                    {onRestoreSnapshot && (
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        size="sm"
-                        className="w-full h-8 text-xs justify-between"
-                        onClick={() => {
-                          onRestoreSnapshot(snap);
-                          toast.success('Restored snapshot view');
-                        }}
-                      >
-                        <span>Restore Heatmap</span>
-                        <ChevronRight className="h-3.5 w-3.5" />
-                      </Button>
+                    {(onRestoreSnapshot || onCompareSnapshot) && (
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {onRestoreSnapshot && (
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            className="h-8 text-xs justify-between px-2.5"
+                            onClick={() => {
+                              onRestoreSnapshot(snap);
+                              toast.success('Restored snapshot view');
+                            }}
+                          >
+                            <span>Restore</span>
+                            <ChevronRight className="h-3.5 w-3.5" />
+                          </Button>
+                        )}
+                        {onCompareSnapshot && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="h-8 text-xs gap-1.5 px-2.5"
+                            onClick={() => onCompareSnapshot(snap.id)}
+                          >
+                            <GitCompare className="h-3.5 w-3.5 text-primary" />
+                            <span>Compare</span>
+                          </Button>
+                        )}
+                      </div>
                     )}
                   </div>
                 ))}
