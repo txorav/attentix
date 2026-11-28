@@ -1,6 +1,63 @@
 import { runSaliencyAnalysis, SaliencyOptions } from '../engine/saliency-engine';
 import { AnalysisProgressStage } from '../types/studio';
-import * as ort from 'onnxruntime-web';
+
+interface OrtTensor {
+  data: Float32Array | ArrayLike<number>;
+}
+
+interface OrtInferenceSession {
+  inputNames: readonly string[];
+  outputNames: readonly string[];
+  run(feeds: Record<string, OrtTensor>): Promise<Record<string, OrtTensor>>;
+}
+
+interface OrtRuntime {
+  env: {
+    wasm?: {
+      wasmPaths?: string;
+      numThreads?: number;
+      simd?: boolean;
+    };
+  };
+  Tensor: new (type: string, data: Float32Array, dims: number[]) => OrtTensor;
+  InferenceSession: {
+    create(
+      modelPath: string,
+      options?: { executionProviders?: string[]; graphOptimizationLevel?: string }
+    ): Promise<OrtInferenceSession>;
+  };
+}
+
+const ORT_CDN_BASE = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
+let cachedOrtRuntime: OrtRuntime | null = null;
+let ortLoadPromise: Promise<OrtRuntime | null> | null = null;
+let ortUnavailable = false;
+
+async function loadOrtRuntime(): Promise<OrtRuntime | null> {
+  if (cachedOrtRuntime) return cachedOrtRuntime;
+  if (ortUnavailable) return null;
+  if (ortLoadPromise) return ortLoadPromise;
+
+  ortLoadPromise = (async () => {
+    try {
+      const mod = await import(/* @vite-ignore */ `${ORT_CDN_BASE}ort.min.mjs`);
+      const runtime = (mod?.default || mod) as OrtRuntime;
+      if (runtime && runtime.InferenceSession && runtime.Tensor) {
+        cachedOrtRuntime = runtime;
+        return runtime;
+      }
+      ortUnavailable = true;
+      return null;
+    } catch {
+      ortUnavailable = true;
+      return null;
+    } finally {
+      ortLoadPromise = null;
+    }
+  })();
+
+  return ortLoadPromise;
+}
 
 export interface SaliencyWorkerRequest {
   id: string;
@@ -134,7 +191,8 @@ function rememberImage(hash: string, rgba: Uint8ClampedArray, width: number, hei
 
 // Global per-model-path cached ONNX InferenceSession instances & known-missing cache
 interface ResolvedOnnxSession {
-  session: ort.InferenceSession;
+  ort: OrtRuntime;
+  session: OrtInferenceSession;
   resolvedModel: string;
 }
 
@@ -167,7 +225,7 @@ function getCandidateModelPaths(tier: string): string[] {
 async function createSessionForUrl(
   modelPath: string,
   threads: number
-): Promise<ort.InferenceSession | null> {
+): Promise<{ ort: OrtRuntime; session: OrtInferenceSession } | null> {
   if (unavailableModelPaths.has(modelPath)) return null;
 
   // Quick HEAD/GET check so missing tier-specific ONNX files don't spam ORT protobuf errors
@@ -188,28 +246,29 @@ async function createSessionForUrl(
     return null;
   }
 
-  if (ort.env.wasm) {
-    const wasmBase =
-      typeof location !== 'undefined' && location.pathname.includes('/attentix')
-        ? '/attentix/'
-        : '/';
-    ort.env.wasm.wasmPaths = wasmBase;
+  const ort = await loadOrtRuntime();
+  if (!ort) return null;
+
+  if (ort.env?.wasm) {
+    ort.env.wasm.wasmPaths = ORT_CDN_BASE;
     ort.env.wasm.numThreads =
       typeof self !== 'undefined' && self.crossOriginIsolated ? threads : 1;
     ort.env.wasm.simd = true;
   }
 
   try {
-    return await ort.InferenceSession.create(modelPath, {
+    const session = await ort.InferenceSession.create(modelPath, {
       executionProviders: ['webgpu', 'webgl', 'wasm'],
       graphOptimizationLevel: 'all',
     });
+    return { ort, session };
   } catch {
     try {
-      return await ort.InferenceSession.create(modelPath, {
+      const session = await ort.InferenceSession.create(modelPath, {
         executionProviders: ['wasm'],
         graphOptimizationLevel: 'all',
       });
+      return { ort, session };
     } catch {
       unavailableModelPaths.add(modelPath);
       return null;
@@ -238,10 +297,14 @@ async function getOrInitOnnxSession(tier: string): Promise<ResolvedOnnxSession |
         const existing = onnxSessions.get(path);
         if (existing) return existing;
 
-        const session = await createSessionForUrl(path, profile.threads);
-        if (session) {
+        const created = await createSessionForUrl(path, profile.threads);
+        if (created) {
           const shortName = path.split('/').pop() || path;
-          const resolved: ResolvedOnnxSession = { session, resolvedModel: shortName };
+          const resolved: ResolvedOnnxSession = {
+            ort: created.ort,
+            session: created.session,
+            resolvedModel: shortName,
+          };
           onnxSessions.set(path, resolved);
           return resolved;
         }
@@ -260,12 +323,13 @@ async function getOrInitOnnxSession(tier: string): Promise<ResolvedOnnxSession |
  * Pre-processes input RGBA buffer into 1x3x288x384 float32 tensor
  */
 function prepareModelInputTensor(
+  ort: OrtRuntime,
   rgba: Uint8ClampedArray,
   width: number,
   height: number,
   modelW = 384,
   modelH = 288
-): ort.Tensor {
+): OrtTensor {
   const planeSize = modelH * modelW;
   const floatArr = new Float32Array(3 * planeSize);
   const inv255 = 1 / 255;
@@ -393,7 +457,8 @@ function blendCropIntoMap(
 }
 
 async function evaluateSingleTensorPass(
-  session: ort.InferenceSession,
+  ort: OrtRuntime,
+  session: OrtInferenceSession,
   cropRgba: Uint8ClampedArray,
   cropW: number,
   cropH: number
@@ -401,7 +466,7 @@ async function evaluateSingleTensorPass(
   const inputName = session.inputNames[0] || 'input_image';
   const outputName = session.outputNames[0] || 'saliency_map';
 
-  const inputTensor = prepareModelInputTensor(cropRgba, cropW, cropH, 384, 288);
+  const inputTensor = prepareModelInputTensor(ort, cropRgba, cropW, cropH, 384, 288);
   const output = await session.run({ [inputName]: inputTensor });
   const rawPred = output[outputName];
   return rawPred?.data
@@ -420,7 +485,8 @@ function postProgress(id: string, stage: string, progress: number, detail?: stri
 }
 
 async function runTierOnnxInference(
-  session: ort.InferenceSession,
+  ort: OrtRuntime,
+  session: OrtInferenceSession,
   rgba: Uint8ClampedArray,
   width: number,
   height: number,
@@ -441,7 +507,7 @@ async function runTierOnnxInference(
     norm === 'fast' || norm === 'medium' ? 1 : norm === 'high' ? 2 : norm === 'max' ? 3 : 5;
 
   postProgress(reqId, `Neural pass 1/${totalPasses}`, 20, 'Global scene context');
-  const globalPass = await evaluateSingleTensorPass(session, rgba, width, height);
+  const globalPass = await evaluateSingleTensorPass(ort, session, rgba, width, height);
   if (reqSeq < latestAcceptedSeq) return null;
 
   const fullMap = resampleFloatMap(globalPass, 384, 288, width, height);
@@ -469,7 +535,7 @@ async function runTierOnnxInference(
     const cropY = Math.max(0, Math.min(height - cropH, Math.round(peakY - cropH / 2)));
 
     const cropRgba = extractCropRgba(rgba, width, height, cropX, cropY, cropW, cropH);
-    const fovealPass = await evaluateSingleTensorPass(session, cropRgba, cropW, cropH);
+    const fovealPass = await evaluateSingleTensorPass(ort, session, cropRgba, cropW, cropH);
     if (reqSeq < latestAcceptedSeq) return null;
 
     blendCropIntoMap(fullMap, width, height, fovealPass, cropW, cropH, cropX, cropY, 0.45);
@@ -483,7 +549,7 @@ async function runTierOnnxInference(
     const zoomX = Math.round((width - zoomW) / 2);
     const zoomY = Math.round((height - zoomH) / 2);
     const zoomRgba = extractCropRgba(rgba, width, height, zoomX, zoomY, zoomW, zoomH);
-    const zoomPass = await evaluateSingleTensorPass(session, zoomRgba, zoomW, zoomH);
+    const zoomPass = await evaluateSingleTensorPass(ort, session, zoomRgba, zoomW, zoomH);
     if (reqSeq < latestAcceptedSeq) return null;
     blendCropIntoMap(fullMap, width, height, zoomPass, zoomW, zoomH, zoomX, zoomY, 0.35);
 
@@ -504,7 +570,7 @@ async function runTierOnnxInference(
     const hotX = Math.max(0, Math.min(width - hotW, Math.round(peakX - hotW / 2)));
     const hotY = Math.max(0, Math.min(height - hotH, Math.round(peakY - hotH / 2)));
     const hotRgba = extractCropRgba(rgba, width, height, hotX, hotY, hotW, hotH);
-    const hotPass = await evaluateSingleTensorPass(session, hotRgba, hotW, hotH);
+    const hotPass = await evaluateSingleTensorPass(ort, session, hotRgba, hotW, hotH);
     if (reqSeq < latestAcceptedSeq) return null;
     blendCropIntoMap(fullMap, width, height, hotPass, hotW, hotH, hotX, hotY, 0.45);
 
@@ -525,7 +591,7 @@ async function runTierOnnxInference(
     const quad = quadrants[q];
     postProgress(reqId, `Neural pass ${q + 2}/5`, 28 + q * 8, quad.label);
     const qRgba = extractCropRgba(rgba, width, height, quad.x, quad.y, quadW, quadH);
-    const qPass = await evaluateSingleTensorPass(session, qRgba, quadW, quadH);
+    const qPass = await evaluateSingleTensorPass(ort, session, qRgba, quadW, quadH);
     if (reqSeq < latestAcceptedSeq) return null;
     blendCropIntoMap(fullMap, width, height, qPass, quadW, quadH, quad.x, quad.y, 0.4);
   }
@@ -605,6 +671,7 @@ if (typeof self !== 'undefined' && typeof (self as any).window === 'undefined') 
             }
             if (resolved) {
               const pred = await runTierOnnxInference(
+                resolved.ort,
                 resolved.session,
                 rgba,
                 width,
